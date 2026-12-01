@@ -6,7 +6,7 @@
 class ClipboardManager
 {
 public:
-    ClipboardManager() = default;
+    ClipboardManager();
     ~ClipboardManager();
 
     ClipboardManager(const ClipboardManager&) = delete;

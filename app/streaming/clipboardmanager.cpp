@@ -16,6 +16,10 @@ struct ClipboardManager::Impl
 #endif
 };
 
+ClipboardManager::ClipboardManager()
+{
+}
+
 ClipboardManager::~ClipboardManager()
 {
     stop();
