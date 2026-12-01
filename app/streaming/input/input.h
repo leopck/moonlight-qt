@@ -93,6 +93,8 @@ public:
 
     void setWindow(SDL_Window* window);
 
+    void setCombinedDisplayMode(bool active, int streamWidth, int streamHeight);
+
     void handleKeyEvent(SDL_KeyboardEvent* event);
 
     void handleMouseButtonEvent(SDL_MouseButtonEvent* event);
@@ -245,6 +247,7 @@ private:
     bool m_AbsoluteMouseMode;
     bool m_AbsoluteTouchMode;
     bool m_DisabledTouchFeedback;
+    bool m_CombinedDisplayMode;
 
     SDL_TouchFingerEvent m_TouchDownEvent[MAX_FINGERS];
     SDL_TimerID m_LeftButtonReleaseTimer;

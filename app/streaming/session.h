@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+#include <memory>
 #include <QMap>
 #include <QSemaphore>
 #include <QQuickWindow>
@@ -11,6 +13,8 @@
 #include "video/decoder.h"
 #include "audio/renderers/renderer.h"
 #include "video/overlaymanager.h"
+
+#include "clipboardmanager.h"
 
 class SupportedVideoFormatList : public QList<int>
 {
@@ -170,6 +174,7 @@ private:
     void toggleFullscreen();
 
     void notifyMouseEmulationMode(bool enabled);
+    void stopClipboardManager();
 
     void updateOptimalWindowDisplayMode();
 
@@ -226,6 +231,9 @@ private:
     void clSetAdaptiveTriggers(uint16_t controllerNumber, uint8_t eventFlags, uint8_t typeLeft, uint8_t typeRight, uint8_t *left, uint8_t *right);
 
     static
+    void clClipboardReceived(uint32_t formatId, uint64_t totalBytes, int fd);
+
+    static
     int arInit(int audioConfiguration,
                const POPUS_MULTISTREAM_CONFIGURATION opusConfig,
                void* arContext, int arFlags);
@@ -247,6 +255,7 @@ private:
 
     StreamingPreferences* m_Preferences;
     bool m_IsFullScreen;
+    bool m_CombinedDisplayActive = false;
     SupportedVideoFormatList m_SupportedVideoFormats; // Sorted in order of descending priority
     STREAM_CONFIGURATION m_StreamConfig;
     DECODER_RENDERER_CALLBACKS m_VideoCallbacks;
@@ -261,6 +270,9 @@ private:
     QQuickWindow* m_QtWindow;
     bool m_UnexpectedTermination;
     SdlInputHandler* m_InputHandler;
+    // Serializes native clipboard callbacks with manager startup and teardown.
+    std::mutex m_ClipboardMutex;
+    std::unique_ptr<ClipboardManager> m_ClipboardManager;
     int m_MouseEmulationRefCount;
     int m_FlushingWindowEventsRef;
     QStringList m_LaunchWarnings;

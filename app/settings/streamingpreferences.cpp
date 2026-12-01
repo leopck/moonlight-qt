@@ -52,6 +52,8 @@
 #define SER_KEEPAWAKE "keepawake"
 #define SER_LANGUAGE "language"
 #define SER_RENDERER "renderer"
+#define SER_SPANALLDISPLAYS "spanalldisplays"
+#define SER_SHARECLIPBOARD "shareclipboard"
 
 #define CURRENT_DEFAULT_VER 2
 
@@ -137,6 +139,8 @@ void StreamingPreferences::reload()
     quitAppAfter = settings.value(SER_QUITAPPAFTER, false).toBool();
     absoluteMouseMode = settings.value(SER_ABSMOUSEMODE, false).toBool();
     absoluteTouchMode = settings.value(SER_ABSTOUCHMODE, true).toBool();
+    spanAllDisplays = settings.value(SER_SPANALLDISPLAYS, false).toBool();
+    shareClipboard = settings.value(SER_SHARECLIPBOARD, false).toBool();
     framePacing = settings.value(SER_FRAMEPACING, false).toBool();
     connectionWarnings = settings.value(SER_CONNWARNINGS, true).toBool();
     configurationWarnings = settings.value(SER_CONFWARNINGS, true).toBool();
@@ -362,6 +366,8 @@ void StreamingPreferences::save()
     settings.setValue(SER_SWAPFACEBUTTONS, swapFaceButtons);
     settings.setValue(SER_CAPTURESYSKEYS, captureSysKeysMode);
     settings.setValue(SER_KEEPAWAKE, keepAwake);
+    settings.setValue(SER_SPANALLDISPLAYS, spanAllDisplays);
+    settings.setValue(SER_SHARECLIPBOARD, shareClipboard);
 }
 
 int StreamingPreferences::getDefaultBitrate(int width, int height, int fps, bool yuv444)
