@@ -869,7 +869,8 @@ bool readWholeSource(const FileEntry &entry, int archiveFd,
   if (!hash.good()) {
     return false;
   }
-  std::vector<std::uint8_t> buffer(kIoChunk);
+  std::vector<std::uint8_t> buffer(
+      static_cast<std::size_t>(std::min<std::uint64_t>(entry.size, kIoChunk)));
   std::uint64_t remaining = entry.size;
   while (remaining != 0) {
     const DWORD requested = static_cast<DWORD>(
@@ -962,13 +963,37 @@ struct Representation {
   std::vector<std::uint8_t> bytes;
 };
 
-bool serializeRepresentations(const std::vector<Representation> &formats,
+bool serializeRepresentations(std::vector<Representation> &formats,
                               UniqueFd &output, std::uint64_t &totalBytes) {
-  totalBytes = kCommonHeaderBytes;
-  for (const Representation &format : formats) {
-    if (!checkedAdd(totalBytes, kRepresentationHeaderBytes + format.bytes.size(),
-                    totalBytes)) {
-      return false;
+  auto computeTotal = [&](const std::vector<Representation> &items,
+                          std::uint64_t &bytesOut) -> bool {
+    bytesOut = kCommonHeaderBytes;
+    for (const Representation &format : items) {
+      if (!checkedAdd(bytesOut, kRepresentationHeaderBytes + format.bytes.size(),
+                      bytesOut)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!computeTotal(formats, totalBytes)) {
+    return false;
+  }
+  if (totalBytes > kMaxSnapshotBytes) {
+    const bool hasCompressedImage = std::any_of(
+        formats.begin(), formats.end(), [](const Representation &item) {
+          return item.kind == kPngKind || item.kind == kJpegKind ||
+                 item.kind == kJfifKind;
+        });
+    if (hasCompressedImage) {
+      formats.erase(std::remove_if(formats.begin(), formats.end(),
+                                   [](const Representation &item) {
+                                     return item.kind == kDibKind;
+                                   }),
+                    formats.end());
+      if (!computeTotal(formats, totalBytes)) {
+        return false;
+      }
     }
   }
   if (formats.empty() || formats.size() > kMaxRepresentations ||
@@ -978,8 +1003,8 @@ bool serializeRepresentations(const std::vector<Representation> &formats,
   output = createTemporaryFd();
   if (output.get() < 0 ||
       !writeFd(output.get(), commonHeader(kSnapshotFormatId,
-                                         static_cast<std::uint32_t>(formats.size()),
-                                         totalBytes))) {
+                                          static_cast<std::uint32_t>(formats.size()),
+                                          totalBytes))) {
     return false;
   }
   for (const Representation &format : formats) {
@@ -1132,19 +1157,7 @@ bool parseDropFiles(const std::vector<std::uint8_t> &bytes,
     }
   }
   if (!doubleNull) {
-    const std::size_t start = unit;
-    while (unit < availableUnits && p[unit] != L'\0') {
-      ++unit;
-    }
-    if (unit >= availableUnits || unit == start || unit - start > 32767 ||
-        sources.size() >= kMaxFileEntries) {
-      return false;
-    }
-    sources.emplace_back(p + start, unit - start);
-    ++unit;
-    if (unit >= availableUnits || p[unit] != L'\0') {
-      return false;
-    }
+    return false;
   }
   return !sources.empty();
 }
@@ -1191,13 +1204,24 @@ CloneResult cloneClipboard(HWND owner, DWORD expectedSequence,
     if (!cloneGlobal(
             static_cast<HGLOBAL>(GetClipboardData(map.clipboardFormat)),
             kMaxSnapshotBytes, format.bytes)) {
-      return CloneResult::Invalid;
+      if (GetClipboardSequenceNumber() != expectedSequence) {
+        return CloneResult::Stale;
+      }
+      continue;
     }
-    if (map.kind == kTextKind &&
-        (format.bytes.size() < 2 || (format.bytes.size() & 1) != 0 ||
-         format.bytes[format.bytes.size() - 2] != 0 ||
-         format.bytes.back() != 0)) {
-      return CloneResult::Invalid;
+    if (map.kind == kTextKind) {
+      const std::size_t units = format.bytes.size() / sizeof(wchar_t);
+      std::size_t nulUnit = units;
+      for (std::size_t unit = 0; unit != units; ++unit) {
+        if (format.bytes[unit * 2] == 0 && format.bytes[unit * 2 + 1] == 0) {
+          nulUnit = unit;
+          break;
+        }
+      }
+      if (nulUnit == units) {
+        continue;
+      }
+      format.bytes.resize((nulUnit + 1) * sizeof(wchar_t));
     }
     formats.push_back(std::move(format));
   }
@@ -1417,6 +1441,7 @@ bool extractFileArchive(int fd, std::uint64_t totalBytes,
     return false;
   }
   std::uint64_t totalFileBytes = 0;
+  std::vector<std::uint8_t> buffer;
   for (std::uint32_t index = 0; index != common.count; ++index) {
     if (stopping.load()) {
       return false;
@@ -1482,7 +1507,11 @@ bool extractFileArchive(int fd, std::uint64_t totalBytes,
       if (!hash.good()) {
         return false;
       }
-      std::vector<std::uint8_t> buffer(kIoChunk);
+      const std::size_t bufferBytes = static_cast<std::size_t>(
+          std::min<std::uint64_t>(entry.size, kIoChunk));
+      if (buffer.size() < bufferBytes) {
+        buffer.resize(bufferBytes);
+      }
       std::uint64_t remaining = entry.size;
       while (remaining != 0) {
         const std::size_t requested = static_cast<std::size_t>(
@@ -1591,7 +1620,8 @@ struct Manager::Impl {
     int fd;
   };
 
-  bool start(SendCallback callback, DesktopSyncCallback sync) {
+  bool start(SendCallback callback, DesktopSyncCallback sync,
+             StartDiagnosticCallback diagnostic) {
     std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex);
     {
       std::lock_guard<std::mutex> lock(stateMutex);
@@ -1607,6 +1637,7 @@ struct Manager::Impl {
     }
     send = std::move(callback);
     desktopSync = std::move(sync);
+    diagnostics = std::move(diagnostic);
     localPending = false;
     openRetryUsed = false;
     suppressedSequence = 0;
@@ -1615,8 +1646,10 @@ struct Manager::Impl {
     try {
       worker = std::thread([this] { threadMain(); });
     } catch (...) {
+      reportStartFailure("thread-create", 0);
       send = {};
       desktopSync = {};
+      diagnostics = {};
       return false;
     }
     std::unique_lock<std::mutex> initLock(initMutex);
@@ -1627,6 +1660,7 @@ struct Manager::Impl {
       worker.join();
       send = {};
       desktopSync = {};
+      diagnostics = {};
       return false;
     }
     {
@@ -1677,6 +1711,7 @@ struct Manager::Impl {
       workerThreadId = 0;
     }
     send = {};
+    diagnostics = {};
   }
 
   bool applyRemote(std::uint32_t formatId, std::uint64_t totalBytes,
@@ -1746,7 +1781,7 @@ struct Manager::Impl {
     return DefWindowProcW(window, message, wparam, lparam);
   }
 
-  LRESULT handleMessage(HWND window, UINT message, WPARAM, LPARAM) {
+  LRESULT handleMessage(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
     case kMessageStop:
       stopping = true;
@@ -1765,7 +1800,7 @@ struct Manager::Impl {
       }
       return 0;
     default:
-      return DefWindowProcW(window, message, 0, 0);
+      return DefWindowProcW(window, message, wparam, lparam);
     }
   }
 
@@ -1840,6 +1875,9 @@ struct Manager::Impl {
     }
     if (cloned == CloneResult::Stale) {
       observedSequence = GetClipboardSequenceNumber();
+      if (!publishedRoot.empty() && observedSequence != publishedSequence) {
+        retirePublished();
+      }
       scheduleLatest(window);
       return;
     }
@@ -1867,6 +1905,9 @@ struct Manager::Impl {
     const DWORD current = GetClipboardSequenceNumber();
     if (current != sequence) {
       observedSequence = current;
+      if (!publishedRoot.empty() && observedSequence != publishedSequence) {
+        retirePublished();
+      }
       scheduleLatest(window);
       return;
     }
@@ -1884,7 +1925,7 @@ struct Manager::Impl {
       return false;
     }
     const DWORD sequence = GetClipboardSequenceNumber();
-    return sequence != 0 && sequence == observedSequence;
+    return sequence == observedSequence;
   }
 
   void drainRemote() {
@@ -1980,6 +2021,18 @@ struct Manager::Impl {
     }
   }
 
+  void reportStartFailure(const char *stage,
+                          std::uint32_t nativeError) noexcept {
+    if (!diagnostics) {
+      return;
+    }
+    try {
+      diagnostics(stage, nativeError);
+    } catch (...) {
+      // Observability must not change startup or cleanup behavior.
+    }
+  }
+
   void threadMain() {
     workerThreadId = GetCurrentThreadId();
     bool oleInitialized = false;
@@ -1991,13 +2044,17 @@ struct Manager::Impl {
         desktopSync();
       }
     } catch (...) {
+      reportStartFailure("desktop-synchronization", 0);
       signalInit(false);
       return;
     }
-    if (SUCCEEDED(OleInitialize(nullptr))) {
+    const HRESULT oleResult = OleInitialize(nullptr);
+    if (SUCCEEDED(oleResult)) {
       oleInitialized = true;
     }
     if (!oleInitialized) {
+      reportStartFailure("ole-initialize",
+                         static_cast<std::uint32_t>(oleResult));
       signalInit(false);
       return;
     }
@@ -2012,6 +2069,7 @@ struct Manager::Impl {
       classRegistered = true;
     }
     if (!classRegistered) {
+      reportStartFailure("register-window-class", GetLastError());
       OleUninitialize();
       signalInit(false);
       return;
@@ -2019,6 +2077,7 @@ struct Manager::Impl {
     hwnd = CreateWindowExW(0, className, L"", 0, 0, 0, 0, 0,
                            HWND_MESSAGE, nullptr, windowClass.hInstance, this);
     if (!hwnd) {
+      reportStartFailure("create-window", GetLastError());
       UnregisterClassW(className, windowClass.hInstance);
       OleUninitialize();
       signalInit(false);
@@ -2033,6 +2092,7 @@ struct Manager::Impl {
                    {RegisterClipboardFormatW(L"JFIF"), kJfifKind}}};
     for (const FormatMap &map : formatMaps) {
       if (map.clipboardFormat == 0) {
+        reportStartFailure("register-clipboard-format", GetLastError());
         DestroyWindow(hwnd);
         hwnd = nullptr;
         UnregisterClassW(className, windowClass.hInstance);
@@ -2043,6 +2103,7 @@ struct Manager::Impl {
     }
     preferredDropEffect = RegisterClipboardFormatW(L"Preferred DropEffect");
     if (!AddClipboardFormatListener(hwnd)) {
+      reportStartFailure("add-clipboard-format-listener", GetLastError());
       DestroyWindow(hwnd);
       hwnd = nullptr;
       UnregisterClassW(className, windowClass.hInstance);
@@ -2051,16 +2112,21 @@ struct Manager::Impl {
       return;
     }
     listenerAdded = true;
-    observedSequence = GetClipboardSequenceNumber();
-    if (observedSequence == 0) {
-      RemoveClipboardFormatListener(hwnd);
-      DestroyWindow(hwnd);
-      hwnd = nullptr;
-      UnregisterClassW(className, windowClass.hInstance);
-      OleUninitialize();
-      signalInit(false);
-      return;
+    {
+      ScopedClipboard access;
+      if (!access.open(hwnd)) {
+        const DWORD error = GetLastError();
+        RemoveClipboardFormatListener(hwnd);
+        DestroyWindow(hwnd);
+        hwnd = nullptr;
+        UnregisterClassW(className, windowClass.hInstance);
+        OleUninitialize();
+        reportStartFailure("open-clipboard", error);
+        signalInit(false);
+        return;
+      }
     }
+    observedSequence = GetClipboardSequenceNumber();
     signalInit(true);
 
     MSG message{};
@@ -2088,6 +2154,7 @@ struct Manager::Impl {
 
   DesktopSyncCallback desktopSync;
   SendCallback send;
+  StartDiagnosticCallback diagnostics;
   std::thread worker;
   std::mutex lifecycleMutex;
   mutable std::mutex stateMutex;
@@ -2120,8 +2187,10 @@ Manager::~Manager() {
   }
 }
 
-bool Manager::start(SendCallback send, DesktopSyncCallback desktopSync) {
-  return impl_->start(std::move(send), std::move(desktopSync));
+bool Manager::start(SendCallback send, DesktopSyncCallback desktopSync,
+                    StartDiagnosticCallback diagnostic) {
+  return impl_->start(std::move(send), std::move(desktopSync),
+                      std::move(diagnostic));
 }
 void Manager::stop() noexcept { impl_->stop(); }
 bool Manager::running() const noexcept {

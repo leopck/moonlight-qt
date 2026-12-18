@@ -15,6 +15,10 @@ bool started = clipboard.start(
     [] {
       // Optional. For example, attach this thread to the input desktop.
       syncThreadDesktop();
+    },
+    [](const char *stage, std::uint32_t nativeError) {
+      // Optional. Report startup failure without Qt or Sunshine types.
+      fprintf(stderr, "Clipboard startup %s: %x\n", stage, nativeError);
     });
 
 // The transport callback transfers the fd here, without closing it.
@@ -22,6 +26,11 @@ bool queued = clipboard.applyRemote(formatId, totalBytes, fd);
 
 clipboard.stop();
 ```
+
+The optional third callback reports startup failure on the worker before
+`start()` returns. `stage` is a static label and `nativeError` is a Win32
+error or HRESULT, or zero if no OS code is available. The core catches callback
+exceptions, so reporting cannot change startup or cleanup behavior.
 
 A `SendCallback` invocation owns `fd` on every path. `applyRemote` also takes
 ownership on every path. Its `false` result means the manager already closed
@@ -85,7 +94,7 @@ Kinds are:
 
 | Kind | Windows representation | Wire data |
 |---:|---|---|
-| 1 | `CF_UNICODETEXT` | Exact UTF-16LE allocation bytes, including the final NUL |
+| 1 | `CF_UNICODETEXT` | UTF-16LE bytes up to and including the first NUL |
 | 2 | Registered `HTML Format` | Full original CF_HTML bytes, not just the fragment |
 | 3 | Registered `Rich Text Format` | Exact RTF bytes |
 | 4 | `CF_DIB` | Packed DIB bytes, with no BMP file header |
@@ -95,8 +104,11 @@ Kinds are:
 
 A snapshot has one through seven unique kinds. Both JPEG names can coexist.
 Capture clones every supported representation that is present. It does not
-drop images or rich text when text is also present. Failure to clone one
-available representation discards the whole local snapshot.
+drop images or rich text when text is also present. If one secondary
+representation fails to clone or exceeds 64 MiB, it is skipped while valid
+representations still transfer. If combined snapshot size exceeds 64 MiB and a
+compressed image (PNG/JPEG/JFIF) is present, uncompressed `CF_DIB` is dropped
+first so the snapshot can still fit.
 
 `CF_HDROP` has priority. If it is present but invalid or cannot be staged, the
 module does not send the other representations as a fallback.
@@ -134,6 +146,15 @@ Only the worker calls `OpenClipboard`, `GetClipboardData`, `EmptyClipboard`,
 `SetClipboardData`, OLE, and sequence-number APIs. The desktop callback also
 runs there before OLE and window creation. The integration can throw from that
 void callback to make `start()` fail.
+
+The caller must provide a desktop in a window station where it has
+`WINSTA_ACCESSCLIPBOARD` access. A zero clipboard sequence is not itself a
+failure; `OpenClipboard()` checks the real opening precondition.
+`GetLastError()` has no documented contract for sequence-number calls.
+
+All messages forwarded to `DefWindowProcW` retain their original `WPARAM`
+and `LPARAM`. Creation and non-client messages use these parameters; replacing
+them with zero violates the Windows callback contract.
 
 `start()` installs its listener and records a silent sequence baseline. It
 never sends the content already present. Later notifications are coalesced

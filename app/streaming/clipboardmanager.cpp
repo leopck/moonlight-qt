@@ -39,6 +39,10 @@ bool ClipboardManager::start()
                 SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                             "Native clipboard transfer could not be queued: %d", result);
             }
+        }, {}, [](const char* stage, uint32_t nativeError) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "Native clipboard startup failed at %s (native error %u)",
+                         stage, nativeError);
         })) {
         return false;
     }

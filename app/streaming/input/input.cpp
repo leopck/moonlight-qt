@@ -314,7 +314,7 @@ void SdlInputHandler::updateKeyboardGrabState()
     if (shouldGrab) {
         Uint32 windowFlags = SDL_GetWindowFlags(m_Window);
         if (m_CaptureSystemKeysMode == StreamingPreferences::CSK_FULLSCREEN &&
-            !(windowFlags & SDL_WINDOW_FULLSCREEN)) {
+            !(windowFlags & SDL_WINDOW_FULLSCREEN) && !m_CombinedDisplayMode) {
             // Ungrab if it's fullscreen only and we left fullscreen
             shouldGrab = false;
         }

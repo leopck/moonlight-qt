@@ -12,7 +12,7 @@ jobs:
     name: Moonlight Windows
     runs-on: windows-2025
     env:
-      CI_VERSION: 6.2.0-productivity.1
+      CI_VERSION: 6.2.0-productivity.2
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -63,6 +63,15 @@ jobs:
       - name: Build installer
         shell: cmd
         run: scripts\generate-bundle.bat Release
+
+      - name: Run MSVC native Windows clipboard smoke test
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS_PATH=%%i"
+          call "%VS_PATH%\VC\Auxiliary\Build\vcvars64.bat"
+          cl /nologo /EHsc /std:c++17 /W4 /D_CRT_SECURE_NO_WARNINGS /Iapp app\productivity\clipboard.cpp tests\native_clipboard_smoke.cpp /Fe:build\native_clipboard_smoke.exe user32.lib ole32.lib shell32.lib bcrypt.lib
+          set SUNSHINE_NATIVE_WINDOWS_CLIPBOARD_TEST=1
+          build\native_clipboard_smoke.exe
 
       - name: Upload Windows installer and portable archives
         if: success()

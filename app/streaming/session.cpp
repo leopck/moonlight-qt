@@ -1810,12 +1810,17 @@ bool Session::startConnectionAsync()
     }
 
 #ifdef Q_OS_WIN32
-    if (m_Preferences->shareClipboard && (LiGetHostFeatureFlags() & LI_FF_CLIPBOARD_V1)) {
-        std::lock_guard<std::mutex> lock(m_ClipboardMutex);
-        m_ClipboardManager = std::make_unique<ClipboardManager>();
-        if (!m_ClipboardManager->start()) {
-            emitLaunchWarning(tr("Native clipboard synchronization could not start on this client."));
-            m_ClipboardManager.reset();
+    if (m_Preferences->shareClipboard) {
+        if (LiIsClipboardNegotiated()) {
+            std::lock_guard<std::mutex> lock(m_ClipboardMutex);
+            m_ClipboardManager = std::make_unique<ClipboardManager>();
+            if (!m_ClipboardManager->start()) {
+                emitLaunchWarning(tr("Native clipboard synchronization could not start on this client."));
+                m_ClipboardManager.reset();
+            }
+        }
+        else {
+            emitLaunchWarning(tr("This host does not support encrypted native clipboard synchronization."));
         }
     }
 #endif
@@ -1960,10 +1965,14 @@ void Session::exec()
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
 
     // We always want a resizable window with High DPI enabled
-    Uint32 defaultWindowFlags = SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE;
+    Uint32 defaultWindowFlags = SDL_WINDOW_ALLOW_HIGHDPI;
     if (m_CombinedDisplayActive) {
-        // Do not use exclusive fullscreen: one continuous borderless surface spans every monitor.
+        // Do not use exclusive fullscreen or WS_THICKFRAME: one continuous borderless
+        // surface spans every monitor cleanly without Windows clamping or top borders.
         defaultWindowFlags |= SDL_WINDOW_BORDERLESS;
+    }
+    else {
+        defaultWindowFlags |= SDL_WINDOW_RESIZABLE;
     }
 
     // If we're starting in windowed mode and the Moonlight GUI is maximized or
@@ -2025,6 +2034,13 @@ void Session::exec()
             QThreadPool::globalInstance()->start(new DeferredSessionCleanupTask(this));
             return;
         }
+    }
+
+    if (m_CombinedDisplayActive) {
+        // Re-apply the exact virtual desktop union in case Windows adjusted the initial
+        // CreateWindow rect across monitors with negative coordinates or mixed DPI.
+        SDL_SetWindowPosition(m_Window, x, y);
+        SDL_SetWindowSize(m_Window, width, height);
     }
 
     m_InputHandler->setWindow(m_Window);
@@ -2300,7 +2316,9 @@ void Session::exec()
                     // NB: Avoid a useless modeset by only doing this if it changed.
                     if (newDisplayIndex != currentDisplayIndex) {
                         currentDisplayIndex = newDisplayIndex;
-                        updateOptimalWindowDisplayMode();
+                        if (!m_CombinedDisplayActive) {
+                            updateOptimalWindowDisplayMode();
+                        }
                     }
 
                     break;
@@ -2337,7 +2355,9 @@ void Session::exec()
             // NB: Avoid a useless modeset by only doing this if it changed.
             if (currentDisplayIndex != SDL_GetWindowDisplayIndex(m_Window)) {
                 currentDisplayIndex = SDL_GetWindowDisplayIndex(m_Window);
-                updateOptimalWindowDisplayMode();
+                if (!m_CombinedDisplayActive) {
+                    updateOptimalWindowDisplayMode();
+                }
             }
 
             // Now that the old decoder is dead, flush any events it may
