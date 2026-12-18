@@ -30,7 +30,6 @@ jobs:
           cache: true
           set-env: false
           add-tools-to-path: false
-          tools: tools_qtcreator_gui
           version: 6.12.1
           aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@073e34d7c2ab4ae6961ed7cca690b3abd5ba5a7e'
 
