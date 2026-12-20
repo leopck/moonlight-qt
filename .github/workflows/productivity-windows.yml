@@ -1,0 +1,84 @@
+---
+name: Productivity Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Moonlight Windows
+    runs-on: windows-2025
+    env:
+      CI_VERSION: 6.2.0-productivity.2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Download Windows dependencies
+        shell: pwsh
+        run: ./setup-deps.ps1
+
+      - name: Install Qt x64
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06
+        with:
+          cache: true
+          set-env: false
+          add-tools-to-path: false
+          version: 6.12.1
+          aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@073e34d7c2ab4ae6961ed7cca690b3abd5ba5a7e'
+
+      - name: Install Qt ARM64 cross compiler
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06
+        with:
+          cache: true
+          set-env: false
+          add-tools-to-path: false
+          arch: win64_msvc2022_arm64_cross_compiled
+          version: 6.12.1
+          aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@073e34d7c2ab4ae6961ed7cca690b3abd5ba5a7e'
+
+      - name: Build x64 binaries and portable package
+        shell: cmd
+        run: |
+          set "PATH=%QT_PATH%;%PATH%"
+          scripts\build-arch.bat Release x64
+        env:
+          QT_PATH: ${{ runner.workspace }}\Qt\6.12.1\msvc2022_64\bin
+
+      - name: Build ARM64 binaries and portable package
+        shell: cmd
+        run: |
+          set "PATH=%QT_PATH%;%PATH%"
+          scripts\build-arch.bat Release arm64
+        env:
+          QT_PATH: ${{ runner.workspace }}\Qt\6.12.1\msvc2022_arm64\bin
+
+      - name: Build installer
+        shell: cmd
+        run: scripts\generate-bundle.bat Release
+
+      - name: Run MSVC native Windows clipboard smoke test
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS_PATH=%%i"
+          call "%VS_PATH%\VC\Auxiliary\Build\vcvars64.bat"
+          cl /nologo /EHsc /std:c++17 /W4 /D_CRT_SECURE_NO_WARNINGS /Iapp app\productivity\clipboard.cpp tests\native_clipboard_smoke.cpp /Fe:build\native_clipboard_smoke.exe user32.lib ole32.lib shell32.lib bcrypt.lib
+          set SUNSHINE_NATIVE_WINDOWS_CLIPBOARD_TEST=1
+          build\native_clipboard_smoke.exe
+
+      - name: Upload Windows installer and portable archives
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: productivity-moonlight-windows
+          path: |
+            build/installer-Release/MoonlightSetup-*.exe
+            build/installer-x64-release/MoonlightPortable-x64-*.zip
+            build/installer-arm64-release/MoonlightPortable-arm64-*.zip
+          if-no-files-found: error

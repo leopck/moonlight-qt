@@ -74,6 +74,11 @@ void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Detected mouse mode toggle combo");
 
+        if (m_CombinedDisplayMode) {
+            // One continuous desktop requires relative input across internal monitor edges.
+            break;
+        }
+
         // Uncapture input
         setCaptureActive(false);
 

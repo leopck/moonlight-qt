@@ -812,6 +812,23 @@ Flickable {
                     ToolTip.text: qsTr("Fullscreen generally provides the best performance, but borderless windowed may work better with features like macOS Spaces, Alt+Tab, screenshot tools, on-screen overlays, etc.")
                 }
 
+                CheckBox {
+                    id: spanAllDisplays
+                    width: parent.width
+                    hoverEnabled: true
+                    text: qsTr("Stream all host displays across local displays")
+                    font.pointSize: 12
+                    checked: StreamingPreferences.spanAllDisplays
+                    onCheckedChanged: {
+                        StreamingPreferences.spanAllDisplays = checked
+                    }
+
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 10000
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Requires the matching productivity-enabled Sunshine host. Uses the normal relative mouse mode and one continuous stream, so dragging keeps working between displays. The single-display resolution setting is ignored.")
+                }
+
                 Row {
                     spacing: 5
                     width: parent.width
@@ -1345,6 +1362,23 @@ Flickable {
                     ToolTip.text: qsTr("This enables seamless mouse control without capturing the client's mouse cursor. It is ideal for remote desktop usage but will not work in most games.") + " " +
                                   qsTr("You can toggle this while streaming using Ctrl+Alt+Shift+M.") + "\n\n" +
                                   qsTr("NOTE: Due to a bug in GeForce Experience, this option may not work properly if your host PC has multiple monitors.")
+                }
+
+                CheckBox {
+                    id: shareClipboardCheck
+                    hoverEnabled: true
+                    width: parent.width
+                    text: qsTr("Share clipboard with the host")
+                    font.pointSize: 12
+                    checked: StreamingPreferences.shareClipboard
+                    onCheckedChanged: {
+                        StreamingPreferences.shareClipboard = checked
+                    }
+
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 10000
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Requires the matching productivity-enabled Sunshine host. Synchronizes text, images, rich formatting, and files in both directions during this stream using normal Ctrl+C and Ctrl+V.")
                 }
 
                 Row {

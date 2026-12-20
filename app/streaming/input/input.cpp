@@ -27,6 +27,7 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
       m_AbsoluteMouseMode(prefs.absoluteMouseMode),
       m_AbsoluteTouchMode(prefs.absoluteTouchMode),
       m_DisabledTouchFeedback(false),
+      m_CombinedDisplayMode(false),
       m_LeftButtonReleaseTimer(0),
       m_RightButtonReleaseTimer(0),
       m_DragTimer(0),
@@ -268,6 +269,16 @@ void SdlInputHandler::setWindow(SDL_Window *window)
     m_Window = window;
 }
 
+void SdlInputHandler::setCombinedDisplayMode(bool active, int streamWidth, int streamHeight)
+{
+    m_CombinedDisplayMode = active;
+    if (active) {
+        m_AbsoluteMouseMode = false;
+        m_StreamWidth = streamWidth;
+        m_StreamHeight = streamHeight;
+    }
+}
+
 void SdlInputHandler::notifyFocusLost()
 {
     // Release mouse cursor when another window is activated (e.g. by using ALT+TAB).
@@ -303,7 +314,7 @@ void SdlInputHandler::updateKeyboardGrabState()
     if (shouldGrab) {
         Uint32 windowFlags = SDL_GetWindowFlags(m_Window);
         if (m_CaptureSystemKeysMode == StreamingPreferences::CSK_FULLSCREEN &&
-            !(windowFlags & SDL_WINDOW_FULLSCREEN)) {
+            !(windowFlags & SDL_WINDOW_FULLSCREEN) && !m_CombinedDisplayMode) {
             // Ungrab if it's fullscreen only and we left fullscreen
             shouldGrab = false;
         }
