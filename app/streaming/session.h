@@ -2,6 +2,7 @@
 
 #include <mutex>
 #include <memory>
+#include <QByteArray>
 #include <QMap>
 #include <QSemaphore>
 #include <QQuickWindow>
@@ -174,6 +175,7 @@ private:
     void toggleFullscreen();
 
     void notifyMouseEmulationMode(bool enabled);
+    void updateStatusOverlay();
     void stopClipboardManager();
 
     void updateOptimalWindowDisplayMode();
@@ -230,6 +232,11 @@ private:
     static
     void clClipboardReceived(uint32_t formatId, uint64_t totalBytes, int fd);
 
+#ifdef Q_OS_WIN32
+    static
+    void clClipboardBufferReceived(uint32_t format, const void* data, size_t length);
+#endif
+
     static
     int arInit(int audioConfiguration,
                const POPUS_MULTISTREAM_CONFIGURATION opusConfig,
@@ -271,6 +278,8 @@ private:
     std::mutex m_ClipboardMutex;
     std::unique_ptr<ClipboardManager> m_ClipboardManager;
     int m_MouseEmulationRefCount;
+    bool m_ConnectionPoor = false;
+    QByteArray m_StreamStartWarning;
     int m_FlushingWindowEventsRef;
     QStringList m_LaunchWarnings;
     bool m_ShouldExit;

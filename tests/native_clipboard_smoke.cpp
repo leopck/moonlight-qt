@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -172,6 +173,88 @@ struct Outbox {
   bool waitForCapture(std::chrono::milliseconds timeout) {
     std::unique_lock<std::mutex> lock(mu);
     return cv.wait_for(lock, timeout, [&] { return captured.has_value(); });
+  }
+};
+
+// Receives snapshots from the in-memory SendBufferCallback path.
+struct BufferOutbox {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::optional<Bytes> captured;
+  std::uint32_t format = 0;
+  std::size_t count = 0;
+
+  bool capture(std::uint32_t fmt, Bytes &&bytes) {
+    std::lock_guard<std::mutex> lock(mu);
+    format = fmt;
+    captured = std::move(bytes);
+    ++count;
+    cv.notify_one();
+    return true;
+  }
+
+  bool waitForCapture(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mu);
+    return cv.wait_for(lock, timeout, [&] { return captured.has_value(); });
+  }
+};
+
+// Builds a format-1 snapshot from (kind, data) records in the given order.
+Bytes snapshotWire(const std::vector<std::pair<std::uint32_t, Bytes>> &records) {
+  std::uint64_t total = 32;
+  for (const auto &record : records) total += 16 + record.second.size();
+  Bytes wire{'P', 'C', 'B', 'B', 1, 0, 1, 0};
+  append32(wire, 32);
+  append32(wire, static_cast<std::uint32_t>(records.size()));
+  append64(wire, total);
+  append64(wire, 0);
+  for (const auto &record : records) {
+    append32(wire, record.first);
+    append32(wire, 0);
+    append64(wire, record.second.size());
+    wire.insert(wire.end(), record.second.begin(), record.second.end());
+  }
+  return wire;
+}
+
+std::optional<std::wstring> environmentValue(const wchar_t *name) {
+  const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
+  if (size == 0) return std::nullopt;
+  std::wstring value(size, L'\0');
+  const DWORD written = GetEnvironmentVariableW(name, value.data(), size);
+  value.resize(written);
+  return value;
+}
+
+// Points TMP and TEMP at a missing directory, so any %TEMP% staging fails.
+struct MissingTempDirectory {
+  std::wstring path;
+  std::optional<std::wstring> savedTmp;
+  std::optional<std::wstring> savedTemp;
+
+  MissingTempDirectory()
+      : path((std::filesystem::temp_directory_path() /
+              (L"moonlight-no-temp-" + std::to_wstring(GetCurrentProcessId()) +
+               L"-missing")).wstring()),
+        savedTmp(environmentValue(L"TMP")),
+        savedTemp(environmentValue(L"TEMP")) {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+    SetEnvironmentVariableW(L"TMP", path.c_str());
+    SetEnvironmentVariableW(L"TEMP", path.c_str());
+  }
+  ~MissingTempDirectory() {
+    SetEnvironmentVariableW(L"TMP", savedTmp ? savedTmp->c_str() : nullptr);
+    SetEnvironmentVariableW(L"TEMP", savedTemp ? savedTemp->c_str() : nullptr);
+  }
+  MissingTempDirectory(const MissingTempDirectory &) = delete;
+  MissingTempDirectory &operator=(const MissingTempDirectory &) = delete;
+
+  bool active() const {
+    wchar_t buffer[MAX_PATH + 1]{};
+    const DWORD length = GetTempPathW(MAX_PATH + 1, buffer);
+    return length != 0 && std::wstring(buffer, length).rfind(path, 0) == 0 &&
+           GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
   }
 };
 
@@ -462,7 +545,154 @@ int main() {
     }
   }
 
-  std::cout << "PASS: Moonlight MSVC native Win32 clipboard smoke tests (5/5)\n";
+  // 6. In-memory fast path: a snapshot <= 4 MiB moves through RAM in both
+  //    directions with every %TEMP% file creation forced to fail.
+  {
+    using productivity::clipboard::kSnapshotFormatId;
+    const UINT pngFmt = RegisterClipboardFormatW(L"PNG");
+    const Bytes text = wideBytes(L"Moonlight in-memory \u03bb\U0001F680");
+    Bytes image(192u * 1024u + 3u);
+    for (std::size_t i = 0; i < image.size(); ++i) {
+      image[i] = static_cast<std::uint8_t>((i * 29u + 1u) & 0xFFu);
+    }
+    const Bytes wire = snapshotWire({{1, text}, {5, image}});
+    MissingTempDirectory noTemp;
+    if (pngFmt == 0 || wire.size() > productivity::clipboard::kInMemoryStagingMaxBytes ||
+        !noTemp.active()) {
+      std::cerr << "FAIL [6]: fixture or TMP redirection\n";
+      return 27;
+    }
+
+    Manager source;
+    Outbox outbound;
+    BufferOutbox outboundBuffers;
+    if (!source.start(
+            [&](std::uint32_t f, std::uint64_t t, int fd) { outbound.capture(f, t, fd); },
+            {}, logStartFailure,
+            [&](std::uint32_t f, Bytes &&b) { return outboundBuffers.capture(f, std::move(b)); })) {
+      std::cerr << "FAIL [6]: source.start()\n";
+      return 28;
+    }
+    if (!writeClipboardFormats({{CF_UNICODETEXT, text}, {pngFmt, image}})) {
+      std::cerr << "FAIL [6]: writeClipboardFormats()\n";
+      return 29;
+    }
+    if (!outboundBuffers.waitForCapture(std::chrono::seconds(5)) ||
+        outboundBuffers.format != kSnapshotFormatId || *outboundBuffers.captured != wire) {
+      std::cerr << "FAIL [6]: in-memory capture missing or wire bytes differ\n";
+      return 30;
+    }
+    source.stop();
+    const auto sent = source.telemetry();
+    if (outbound.waitForCapture(std::chrono::milliseconds(1)) || sent.captureCount != 1 ||
+        sent.inMemoryCaptures < 1 || sent.diskCaptures != 0 || sent.bytesSent != wire.size()) {
+      std::cerr << "FAIL [6]: capture used the fd path or telemetry is wrong\n";
+      return 31;
+    }
+
+    writeClipboardFormats({});
+    Manager receiver;
+    Outbox echo;
+    BufferOutbox echoBuffers;
+    if (!receiver.start(
+            [&](std::uint32_t f, std::uint64_t t, int fd) { echo.capture(f, t, fd); },
+            {}, logStartFailure,
+            [&](std::uint32_t f, Bytes &&b) { return echoBuffers.capture(f, std::move(b)); })) {
+      std::cerr << "FAIL [6]: receiver.start()\n";
+      return 32;
+    }
+    if (!receiver.applyRemoteBuffer(kSnapshotFormatId, wire)) {
+      std::cerr << "FAIL [6]: applyRemoteBuffer()\n";
+      return 33;
+    }
+    bool matched = false;
+    for (int i = 0; i < 100; ++i) {
+      if (readClipboardFormat(pngFmt) == image && readClipboardFormat(CF_UNICODETEXT) == text) {
+        matched = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (!matched) {
+      std::cerr << "FAIL [6]: in-memory snapshot did not land on Windows clipboard\n";
+      return 34;
+    }
+    if (echo.waitForCapture(std::chrono::milliseconds(150)) ||
+        echoBuffers.waitForCapture(std::chrono::milliseconds(1))) {
+      std::cerr << "FAIL [6]: in-memory apply triggered outbound echo\n";
+      return 35;
+    }
+    receiver.stop();
+    const auto received = receiver.telemetry();
+    if (received.applyCount != 1 || received.inMemoryApplies < 1 || received.diskApplies != 0 ||
+        received.bytesReceived != wire.size() || received.captureCount != 0) {
+      std::cerr << "FAIL [6]: apply telemetry is wrong\n";
+      return 36;
+    }
+  }
+
+  // 7. A snapshot above 4 MiB keeps the %TEMP% fd path even with a buffer
+  //    callback, and applyRemoteBuffer rejects oversized or non-snapshot input.
+  {
+    using productivity::clipboard::kSnapshotFormatId;
+    const UINT pngFmt = RegisterClipboardFormatW(L"PNG");
+    const Bytes text = wideBytes(L"Five MiB image");
+    const Bytes image(5u * 1024u * 1024u, 0x5A);
+    const Bytes wire = snapshotWire({{1, text}, {5, image}});
+
+    Manager source;
+    Outbox outbound;
+    BufferOutbox outboundBuffers;
+    if (pngFmt == 0 ||
+        !source.start(
+            [&](std::uint32_t f, std::uint64_t t, int fd) { outbound.capture(f, t, fd); },
+            {}, logStartFailure,
+            [&](std::uint32_t f, Bytes &&b) { return outboundBuffers.capture(f, std::move(b)); })) {
+      std::cerr << "FAIL [7]: source.start()\n";
+      return 37;
+    }
+    if (!writeClipboardFormats({{CF_UNICODETEXT, text}, {pngFmt, image}})) {
+      std::cerr << "FAIL [7]: writeClipboardFormats()\n";
+      return 38;
+    }
+    if (!outbound.waitForCapture(std::chrono::seconds(10)) ||
+        outbound.format != kSnapshotFormatId || *outbound.captured != wire) {
+      std::cerr << "FAIL [7]: large snapshot did not use the fd path\n";
+      return 39;
+    }
+    source.stop();
+    const auto sent = source.telemetry();
+    if (outboundBuffers.count != 0 || sent.diskCaptures != 1 || sent.inMemoryCaptures != 0 ||
+        sent.bytesSent != wire.size()) {
+      std::cerr << "FAIL [7]: large capture telemetry is wrong\n";
+      return 40;
+    }
+
+    writeClipboardFormats({});
+    Manager receiver;
+    Outbox echo;
+    if (!receiver.start(
+            [&](std::uint32_t f, std::uint64_t t, int fd) { echo.capture(f, t, fd); },
+            {}, logStartFailure)) {
+      std::cerr << "FAIL [7]: receiver.start()\n";
+      return 41;
+    }
+    const Bytes small = snapshotWire({{1, text}});
+    if (receiver.applyRemoteBuffer(kSnapshotFormatId, wire) ||
+        receiver.applyRemoteBuffer(productivity::clipboard::kFileArchiveFormatId, small) ||
+        receiver.applyRemoteBuffer(kSnapshotFormatId, Bytes(small.begin(), small.begin() + 31))) {
+      std::cerr << "FAIL [7]: applyRemoteBuffer accepted invalid input\n";
+      return 42;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    receiver.stop();
+    if (readClipboardFormat(CF_UNICODETEXT).has_value() || receiver.telemetry().applyCount != 0) {
+      std::cerr << "FAIL [7]: rejected buffer changed the clipboard\n";
+      return 43;
+    }
+  }
+
+  std::cout << "PASS: Moonlight MSVC native Win32 clipboard smoke tests (7/7)\n";
   return 0;
 }
 #else

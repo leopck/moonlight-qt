@@ -826,7 +826,8 @@ Flickable {
                     ToolTip.delay: 1000
                     ToolTip.timeout: 10000
                     ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Requires the matching productivity-enabled Sunshine host. Uses the normal relative mouse mode and one continuous stream, so dragging keeps working between displays. The single-display resolution setting is ignored.")
+                    ToolTip.text: qsTr("Requires a paired Sunshine host with productivity support.") + "\n\n" +
+                                  qsTr("One continuous stream lets you drag between displays in relative mouse mode. The single-display resolution setting is ignored.")
                 }
 
                 Row {
@@ -1378,7 +1379,9 @@ Flickable {
                     ToolTip.delay: 1000
                     ToolTip.timeout: 10000
                     ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Requires the matching productivity-enabled Sunshine host. Synchronizes text, images, rich formatting, and files in both directions during this stream using normal Ctrl+C and Ctrl+V.")
+                    ToolTip.text: qsTr("Requires a paired Sunshine host with productivity support.") + "\n\n" +
+                                  qsTr("After connecting, press Ctrl+C again to start syncing in either direction. Paste with Ctrl+V.") + "\n\n" +
+                                  qsTr("Text, rich text and image snapshots up to 4 MiB transfer instantly in memory. Snapshots can be up to 64 MiB. File Explorer archives of files and folders can be up to 1 GiB.")
                 }
 
                 Row {
