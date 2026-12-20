@@ -677,10 +677,10 @@ int main() {
       std::cerr << "FAIL [7]: receiver.start()\n";
       return 41;
     }
-    const Bytes small = snapshotWire({{1, text}});
+    const Bytes tinySnapshot = snapshotWire({{1, text}});
     if (receiver.applyRemoteBuffer(kSnapshotFormatId, wire) ||
-        receiver.applyRemoteBuffer(productivity::clipboard::kFileArchiveFormatId, small) ||
-        receiver.applyRemoteBuffer(kSnapshotFormatId, Bytes(small.begin(), small.begin() + 31))) {
+        receiver.applyRemoteBuffer(productivity::clipboard::kFileArchiveFormatId, tinySnapshot) ||
+        receiver.applyRemoteBuffer(kSnapshotFormatId, Bytes(tinySnapshot.begin(), tinySnapshot.begin() + 31))) {
       std::cerr << "FAIL [7]: applyRemoteBuffer accepted invalid input\n";
       return 42;
     }
