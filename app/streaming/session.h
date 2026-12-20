@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
+#include <mutex>
 
 #include <QSemaphore>
 #include <QQuickWindow>
@@ -13,6 +15,8 @@
 #include "video/decoder.h"
 #include "audio/renderers/renderer.h"
 #include "video/overlaymanager.h"
+
+#include "clipboardmanager.h"
 
 class Session : public QObject
 {
@@ -93,6 +97,7 @@ private:
     void toggleFullscreen();
 
     void notifyMouseEmulationMode(bool enabled);
+    void stopClipboardManager();
 
     void updateOptimalWindowDisplayMode();
 
@@ -135,6 +140,9 @@ private:
     void clSetAdaptiveTriggers(uint16_t controllerNumber, uint8_t eventFlags, uint8_t typeLeft, uint8_t typeRight, uint8_t *left, uint8_t *right);
 
     static
+    void clClipboardReceived(uint32_t formatId, uint64_t totalBytes, int fd);
+
+    static
     int arInit(int audioConfiguration,
                const POPUS_MULTISTREAM_CONFIGURATION opusConfig,
                void* arContext, int arFlags);
@@ -156,6 +164,7 @@ private:
 
     StreamingPreferences* m_Preferences;
     bool m_IsFullScreen;
+    bool m_CombinedDisplayActive = false;
     STREAM_CONFIGURATION m_StreamConfig;
     DECODER_RENDERER_CALLBACKS m_VideoCallbacks;
     AUDIO_RENDERER_CALLBACKS m_AudioCallbacks;
@@ -170,6 +179,9 @@ private:
     bool m_UnexpectedTermination;
     int m_TerminationErrorCode;
     SdlInputHandler* m_InputHandler;
+    // Serializes native clipboard callbacks with manager startup and teardown.
+    std::mutex m_ClipboardMutex;
+    std::unique_ptr<ClipboardManager> m_ClipboardManager;
     int m_MouseEmulationRefCount;
     int m_FlushingWindowEventsRef;
     QStringList m_LaunchWarnings;

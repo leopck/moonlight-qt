@@ -21,6 +21,45 @@ You can follow development on our [Discord server](https://moonlight-stream.org/
  - Support for both pointer capture (for games) and direct mouse control (for remote desktop)
  - Support for passing system-wide keyboard shortcuts like Alt+Tab to the host
  
+## Productivity extensions in this source tree
+
+This build adds native clipboard sharing and combined-display streaming for a
+matching Windows Sunshine host. These are a new protocol implementation, not
+features of an unmodified Moonlight/Sunshine installation. Build both the client
+and the matching host using their normal Windows build requirements.
+
+Two opt-in options are available in **Settings** when starting a stream:
+
+| Option | Effect |
+|---|---|
+| Share clipboard with the host | Copies supported clipboard data in both directions |
+| Stream all host displays across local displays | Shows the extended host desktop |
+
+Clipboard sharing is automatic during the stream. Ordinary **Ctrl+C** and
+**Ctrl+V** remain normal remote keystrokes; no Ctrl+Alt+Shift clipboard shortcut
+is needed. Sharing starts only after the paired client and host negotiate the
+feature over encrypted control V2. Clipboard content already present at stream
+start remains private. The stock-host UTF-8 text-paste fallback remains.
+
+Supported clipboard representations are Unicode text, complete HTML and RTF,
+packed DIB, PNG, JPEG/JFIF images, and Explorer files/directories transferred as
+content. Virtual OLE files, shell PIDLs, arbitrary private formats, and
+IStorage/OLE object graphs are not transferable generically. These failures are
+not reported as successful transfers. Received files are staged below the local
+temporary directory; published generations can remain there until superseded.
+
+Entire clipboard snapshots are limited to 64 MiB. Explorer archives and their
+aggregate source file content are limited to 1 GiB by the shared native core.
+Clipboard listeners, change throttling, file hashing, and transport are
+asynchronous; no end-to-end latency guarantee is claimed.
+
+Combined-display mode requires an **extended** Windows desktop, not cloned
+outputs. One encoder and one borderless surface span the host and client
+displays, preserving button-held mouse drags. It uses normal relative mouse
+control even when absolute mouse mode is enabled. Rotated, overlapping,
+mixed-format, or changing capture outputs can be rejected rather than silently
+dropped. The single-display resolution setting is ignored in this mode.
+
 ## Downloads
 - [Windows, macOS, and Steam Link](https://github.com/moonlight-stream/moonlight-qt/releases)
 - [Snap (for Ubuntu-based Linux distros)](https://snapcraft.io/moonlight)

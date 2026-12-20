@@ -1,6 +1,7 @@
 #include "session.h"
 #include "settings/streamingpreferences.h"
 #include "streaming/streamutils.h"
+#include "clipboardmanager.h"
 #include "backend/richpresencemanager.h"
 
 #include <Limelight.h>
@@ -67,7 +68,8 @@ CONNECTION_LISTENER_CALLBACKS Session::k_ConnCallbacks = {
     Session::clRumbleTriggers,
     Session::clSetMotionEventState,
     Session::clSetControllerLED,
-    Session::clSetAdaptiveTriggers
+    Session::clSetAdaptiveTriggers,
+    Session::clClipboardReceived
 };
 
 Session* Session::s_ActiveSession;
@@ -297,6 +299,29 @@ void Session::clSetAdaptiveTriggers(uint16_t controllerNumber, uint8_t eventFlag
     if (SDL_PushEvent(&setControllerLEDEvent) <= 0) {
         SDL_free(state);
     }
+}
+
+void Session::clClipboardReceived(uint32_t formatId, uint64_t totalBytes, int fd)
+{
+    Session* session = s_ActiveSession;
+    if (session != nullptr) {
+        std::lock_guard<std::mutex> lock(session->m_ClipboardMutex);
+        if (session->m_ClipboardManager) {
+            // applyRemote() takes ownership of fd on every path.
+            session->m_ClipboardManager->applyRemote(formatId, totalBytes, fd);
+            return;
+        }
+    }
+
+    ClipboardManager::closeDescriptor(fd);
+}
+
+void Session::stopClipboardManager()
+{
+    // A receive callback must finish before the wrapper destroys the native
+    // worker that it is calling into.
+    std::lock_guard<std::mutex> lock(m_ClipboardMutex);
+    m_ClipboardManager.reset();
 }
 
 
@@ -706,6 +731,14 @@ bool Session::initialize(QQuickWindow* qtWindow)
     LiInitializeStreamConfiguration(&m_StreamConfig);
     m_StreamConfig.width = m_Preferences->width;
     m_StreamConfig.height = m_Preferences->height;
+#ifdef Q_OS_WIN32
+    if (m_Preferences->shareClipboard) {
+        m_StreamConfig.clientFeatures |= LI_FF_CLIPBOARD_V1;
+    }
+#endif
+    if (m_Preferences->spanAllDisplays) {
+        m_StreamConfig.clientFeatures |= LI_FF_COMBINED_DISPLAY_V1;
+    }
 
     int x, y, width, height;
     getWindowDimensions(m_StreamConfig.width, m_StreamConfig.height, false, x, y, width, height);
@@ -1627,6 +1660,12 @@ void Session::updateOptimalWindowDisplayMode()
 
 void Session::toggleFullscreen()
 {
+    if (m_CombinedDisplayActive) {
+        // Productivity mode always spans the selected displays in one borderless window.
+        // Keeping internal monitor edges out of the windowing system preserves held-button drags.
+        return;
+    }
+
     bool fullScreen = !(SDL_GetWindowFlags(m_Window) & m_FullScreenFlag);
 
 #if defined(Q_OS_WIN32) || defined(Q_OS_DARWIN)
@@ -1878,6 +1917,36 @@ bool Session::startConnectionAsync()
         return false;
     }
 
+    if (m_Preferences->spanAllDisplays) {
+        int combinedWidth, combinedHeight;
+        if ((LiGetHostFeatureFlags() & LI_FF_COMBINED_DISPLAY_V1) &&
+                LiGetCurrentStreamDimensions(&combinedWidth, &combinedHeight)) {
+            m_CombinedDisplayActive = true;
+            m_StreamConfig.width = combinedWidth;
+            m_StreamConfig.height = combinedHeight;
+            m_InputHandler->setCombinedDisplayMode(true, combinedWidth, combinedHeight);
+        }
+        else {
+            emitLaunchWarning(tr("This host does not support combined-display streaming. Using its normal single-display mode."));
+        }
+    }
+
+#ifdef Q_OS_WIN32
+    if (m_Preferences->shareClipboard) {
+        if (LiIsClipboardNegotiated()) {
+            std::lock_guard<std::mutex> lock(m_ClipboardMutex);
+            m_ClipboardManager = std::make_unique<ClipboardManager>();
+            if (!m_ClipboardManager->start()) {
+                emitLaunchWarning(tr("Native clipboard synchronization could not start on this client."));
+                m_ClipboardManager.reset();
+            }
+        }
+        else {
+            emitLaunchWarning(tr("This host does not support encrypted native clipboard synchronization."));
+        }
+    }
+#endif
+
     emit connectionStarted();
     return true;
 }
@@ -1948,6 +2017,10 @@ void Session::interrupt()
 
 void Session::dispatchDeferredCleanup()
 {
+    // Stop clipboard production before common-c begins its teardown. Callbacks
+    // arriving afterwards are discarded by clClipboardReceived().
+    stopClipboardManager();
+
     // Interrupt the connection immediately so moonlight-common-c does not
     // spawn new termination callbacks before LiStopConnection() runs.
     LiInterruptConnection();
@@ -2003,7 +2076,39 @@ void Session::exec()
     QCoreApplication::sendPostedEvents();
 
     int x, y, width, height;
-    getWindowDimensions(m_StreamConfig.width, m_StreamConfig.height, false, x, y, width, height);
+    if (m_CombinedDisplayActive) {
+        SDL_Rect desktopUnion = {};
+        bool haveBounds = false;
+        for (int i = 0; i < SDL_GetNumVideoDisplays(); i++) {
+            SDL_Rect bounds;
+            if (SDL_GetDisplayBounds(i, &bounds) != 0) {
+                continue;
+            }
+            if (!haveBounds) {
+                desktopUnion = bounds;
+                haveBounds = true;
+            }
+            else {
+                int left = SDL_min(desktopUnion.x, bounds.x);
+                int top = SDL_min(desktopUnion.y, bounds.y);
+                int right = SDL_max(desktopUnion.x + desktopUnion.w, bounds.x + bounds.w);
+                int bottom = SDL_max(desktopUnion.y + desktopUnion.h, bounds.y + bounds.h);
+                desktopUnion = {left, top, right - left, bottom - top};
+            }
+        }
+        if (!haveBounds || desktopUnion.w <= 0 || desktopUnion.h <= 0) {
+            emit displayLaunchError(tr("Unable to determine local display bounds; combined-display streaming cannot start."));
+            dispatchDeferredCleanup();
+            return;
+        }
+        x = desktopUnion.x;
+        y = desktopUnion.y;
+        width = desktopUnion.w;
+        height = desktopUnion.h;
+    }
+    else {
+        getWindowDimensions(m_StreamConfig.width, m_StreamConfig.height, false, x, y, width, height);
+    }
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Initial window dimensions: %dx%d", width, height);
 
 #ifdef STEAM_LINK
@@ -2023,11 +2128,19 @@ void Session::exec()
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
 
     // We always want a resizable window with High DPI enabled
-    Uint32 defaultWindowFlags = SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE;
+    Uint32 defaultWindowFlags = SDL_WINDOW_ALLOW_HIGHDPI;
+    if (m_CombinedDisplayActive) {
+        // Do not use exclusive fullscreen or WS_THICKFRAME: one continuous borderless
+        // surface spans every monitor cleanly without Windows clamping or top borders.
+        defaultWindowFlags |= SDL_WINDOW_BORDERLESS;
+    }
+    else {
+        defaultWindowFlags |= SDL_WINDOW_RESIZABLE;
+    }
 
     // If we're starting in windowed mode and the Moonlight GUI is maximized or
     // minimized, match that with the streaming window.
-    if (!m_IsFullScreen && m_QtWindow != nullptr) {
+    if (!m_IsFullScreen && m_QtWindow != nullptr && !m_CombinedDisplayActive) {
 #if QT_VERSION >= QT_VERSION_CHECK(5, 10, 0)
         // Qt 5.10+ can propagate multiple states together
         if (m_QtWindow->windowStates() & Qt::WindowMaximized) {
@@ -2087,6 +2200,13 @@ void Session::exec()
         }
     }
 
+    if (m_CombinedDisplayActive) {
+        // Re-apply the exact virtual desktop union in case Windows adjusted the initial
+        // CreateWindow rect across monitors with negative coordinates or mixed DPI.
+        SDL_SetWindowPosition(m_Window, x, y);
+        SDL_SetWindowSize(m_Window, width, height);
+    }
+
     m_InputHandler->setWindow(m_Window);
 
     QSvgRenderer svgIconRenderer(QString(":/res/moonlight.svg"));
@@ -2110,12 +2230,13 @@ void Session::exec()
     }
 #endif
 
-    // Update the window display mode based on our current monitor
-    // for if/when we enter full-screen mode.
-    updateOptimalWindowDisplayMode();
+    // Exclusive single-monitor modes are incompatible with a continuous combined desktop.
+    if (!m_CombinedDisplayActive) {
+        updateOptimalWindowDisplayMode();
+    }
 
-    // Enter full screen if requested
-    if (m_IsFullScreen) {
+    // Enter full screen if requested. Combined mode already covers all local displays.
+    if (m_IsFullScreen && !m_CombinedDisplayActive) {
         SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
     }
 
@@ -2126,7 +2247,7 @@ void Session::exec()
     // We still capture in windowed absolute mode because it doesn't
     // constrain the motion of the cursor. This allows the user to
     // easily reposition or resize the window.
-    if (m_IsFullScreen || m_Preferences->absoluteMouseMode) {
+    if ((m_IsFullScreen || m_CombinedDisplayActive) || m_Preferences->absoluteMouseMode) {
         // HACK: For Wayland, we wait until we get the first SDL_WINDOWEVENT_ENTER
         // event where it seems to work consistently on GNOME. For other platforms,
         // especially where SDL may call SDL_RecreateWindow(), we must only capture
@@ -2368,7 +2489,9 @@ void Session::exec()
                     // NB: Avoid a useless modeset by only doing this if it changed.
                     if (newDisplayIndex != currentDisplayIndex) {
                         currentDisplayIndex = newDisplayIndex;
-                        updateOptimalWindowDisplayMode();
+                        if (!m_CombinedDisplayActive) {
+                            updateOptimalWindowDisplayMode();
+                        }
                     }
 
                     // After a window resize, we need to reset the pointer lock region
@@ -2408,7 +2531,9 @@ void Session::exec()
             // NB: Avoid a useless modeset by only doing this if it changed.
             if (currentDisplayIndex != SDL_GetWindowDisplayIndex(m_Window)) {
                 currentDisplayIndex = SDL_GetWindowDisplayIndex(m_Window);
-                updateOptimalWindowDisplayMode();
+                if (!m_CombinedDisplayActive) {
+                    updateOptimalWindowDisplayMode();
+                }
             }
 
             // Now that the old decoder is dead, flush any events it may
