@@ -30,10 +30,12 @@
 #define SDL_CODE_GAMECONTROLLER_SET_CONTROLLER_LED 104
 #define SDL_CODE_GAMECONTROLLER_SET_ADAPTIVE_TRIGGERS 105
 #define SDL_CODE_CONNECTION_TERMINATED 106
+#define SDL_CODE_CONNECTION_STATUS 120
 
 #include <openssl/rand.h>
 
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QReadLocker>
 #include <QRunnable>
 #include <QThread>
@@ -69,7 +71,12 @@ CONNECTION_LISTENER_CALLBACKS Session::k_ConnCallbacks = {
     Session::clSetMotionEventState,
     Session::clSetControllerLED,
     Session::clSetAdaptiveTriggers,
-    Session::clClipboardReceived
+    Session::clClipboardReceived,
+#ifdef Q_OS_WIN32
+    Session::clClipboardBufferReceived
+#else
+    nullptr
+#endif
 };
 
 Session* Session::s_ActiveSession;
@@ -201,23 +208,12 @@ void Session::clConnectionStatusUpdate(int connectionStatus)
         return;
     }
 
-    if (s_ActiveSession->m_MouseEmulationRefCount > 0) {
-        // Don't display the overlay if mouse emulation is already using it
-        return;
-    }
-
-    switch (connectionStatus)
-    {
-    case CONN_STATUS_POOR:
-        s_ActiveSession->m_OverlayManager.updateOverlayText(Overlay::OverlayStatusUpdate,
-                                                            s_ActiveSession->m_StreamConfig.bitrate > 5000 ?
-                                                                "Slow connection to PC\nReduce your bitrate" : "Poor connection to PC");
-        s_ActiveSession->m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, true);
-        break;
-    case CONN_STATUS_OKAY:
-        s_ActiveSession->m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
-        break;
-    }
+    // Keep all updates to the shared status overlay on the SDL thread.
+    SDL_Event event = {};
+    event.type = SDL_USEREVENT;
+    event.user.code = SDL_CODE_CONNECTION_STATUS;
+    event.user.data1 = reinterpret_cast<void*>(static_cast<intptr_t>(connectionStatus));
+    SDL_PushEvent(&event);
 }
 
 void Session::clSetHdrMode(bool enabled)
@@ -315,6 +311,19 @@ void Session::clClipboardReceived(uint32_t formatId, uint64_t totalBytes, int fd
 
     ClipboardManager::closeDescriptor(fd);
 }
+
+#ifdef Q_OS_WIN32
+void Session::clClipboardBufferReceived(uint32_t format, const void* data, size_t length)
+{
+    Session* session = s_ActiveSession;
+    if (session != nullptr) {
+        std::lock_guard<std::mutex> lock(session->m_ClipboardMutex);
+        if (session->m_ClipboardManager) {
+            session->m_ClipboardManager->applyRemoteBuffer(format, data, length);
+        }
+    }
+}
+#endif
 
 void Session::stopClipboardManager()
 {
@@ -1715,15 +1724,27 @@ void Session::notifyMouseEmulationMode(bool enabled)
 {
     m_MouseEmulationRefCount += enabled ? 1 : -1;
     SDL_assert(m_MouseEmulationRefCount >= 0);
+    updateStatusOverlay();
+}
 
-    // We re-use the status update overlay for mouse mode notification
+void Session::updateStatusOverlay()
+{
+    const char* text = nullptr;
     if (m_MouseEmulationRefCount > 0) {
-        m_OverlayManager.updateOverlayText(Overlay::OverlayStatusUpdate, "Gamepad mouse mode active\nLong press Start to deactivate");
-        m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, true);
+        text = "Gamepad mouse mode active\nLong press Start to deactivate";
     }
-    else {
-        m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
+    else if (!m_StreamStartWarning.isEmpty()) {
+        text = m_StreamStartWarning.constData();
     }
+    else if (m_ConnectionPoor) {
+        text = m_StreamConfig.bitrate > 5000 ?
+                "Slow connection to PC\nReduce your bitrate" : "Poor connection to PC";
+    }
+
+    if (text) {
+        m_OverlayManager.updateOverlayText(Overlay::OverlayStatusUpdate, text);
+    }
+    m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, text != nullptr);
 }
 
 class AsyncConnectionStartThread : public QThread
@@ -1917,6 +1938,8 @@ bool Session::startConnectionAsync()
         return false;
     }
 
+    // The Qt view already showed the validation warnings before Session::start().
+    const auto firstStreamWarning = m_LaunchWarnings.size();
     if (m_Preferences->spanAllDisplays) {
         int combinedWidth, combinedHeight;
         if ((LiGetHostFeatureFlags() & LI_FF_COMBINED_DISPLAY_V1) &&
@@ -1925,6 +1948,8 @@ bool Session::startConnectionAsync()
             m_StreamConfig.width = combinedWidth;
             m_StreamConfig.height = combinedHeight;
             m_InputHandler->setCombinedDisplayMode(true, combinedWidth, combinedHeight);
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Combined multi-display streaming active: %dx%d", combinedWidth, combinedHeight);
         }
         else {
             emitLaunchWarning(tr("This host does not support combined-display streaming. Using its normal single-display mode."));
@@ -1936,8 +1961,14 @@ bool Session::startConnectionAsync()
         if (LiIsClipboardNegotiated()) {
             std::lock_guard<std::mutex> lock(m_ClipboardMutex);
             m_ClipboardManager = std::make_unique<ClipboardManager>();
-            if (!m_ClipboardManager->start()) {
-                emitLaunchWarning(tr("Native clipboard synchronization could not start on this client."));
+            if (m_ClipboardManager->start()) {
+                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Encrypted native clipboard sync active");
+            }
+            else {
+                const auto error = QString::fromStdString(m_ClipboardManager->lastStartError());
+                emitLaunchWarning(error.isEmpty() ?
+                                  tr("Native clipboard synchronization could not start on this client.") :
+                                  tr("Clipboard sync could not start on this client: %1").arg(error));
                 m_ClipboardManager.reset();
             }
         }
@@ -1946,6 +1977,15 @@ bool Session::startConnectionAsync()
         }
     }
 #endif
+
+    for (auto i = firstStreamWarning; i < m_LaunchWarnings.size(); ++i) {
+        const auto warning = m_LaunchWarnings.at(i).toUtf8();
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "%s", warning.constData());
+        if (!m_StreamStartWarning.isEmpty()) {
+            m_StreamStartWarning += '\n';
+        }
+        m_StreamStartWarning += warning;
+    }
 
     emit connectionStarted();
     return true;
@@ -2292,10 +2332,18 @@ void Session::exec()
     // Switch to async logging mode when we enter the SDL loop
     StreamUtils::enterAsyncLoggingMode();
 
+    QElapsedTimer streamWarningTimer;
+
     // Hijack this thread to be the SDL main thread. We have to do this
     // because we want to suspend all Qt processing until the stream is over.
     SDL_Event event;
     for (;;) {
+        if (streamWarningTimer.isValid() && streamWarningTimer.hasExpired(5000)) {
+            streamWarningTimer.invalidate();
+            m_StreamStartWarning.clear();
+            updateStatusOverlay();
+        }
+
 #if SDL_VERSION_ATLEAST(2, 0, 18) && !defined(STEAM_LINK)
         // SDL 2.0.18 has a proper wait event implementation that uses platform
         // support to block on events rather than polling on Windows, macOS, X11,
@@ -2335,6 +2383,10 @@ void Session::exec()
 
         case SDL_USEREVENT:
             switch (event.user.code) {
+            case SDL_CODE_CONNECTION_STATUS:
+                m_ConnectionPoor = reinterpret_cast<intptr_t>(event.user.data1) == CONN_STATUS_POOR;
+                updateStatusOverlay();
+                break;
             case SDL_CODE_FRAME_READY:
                 if (m_VideoDecoder != nullptr) {
                     m_VideoDecoder->renderFrameOnMainThread();
@@ -2580,6 +2632,12 @@ void Session::exec()
                     needsPostDecoderCreationCapture = false;
                 }
             }
+
+            // Start the timeout only after the renderer can show the warning.
+            if (!m_StreamStartWarning.isEmpty() && !streamWarningTimer.isValid()) {
+                streamWarningTimer.start();
+            }
+            updateStatusOverlay();
 
             // Request an IDR frame to complete the reset
             LiRequestIdrFrame();
