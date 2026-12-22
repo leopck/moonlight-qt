@@ -1,8 +1,19 @@
 #include "clipboardmanager.h"
 
-#ifdef _WIN32
+#ifdef Q_OS_WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <algorithm>
+
 #include "productivity/clipboard.h"
 #include <Limelight.h>
+#include <QDir>
 #include <io.h>
 #include <new>
 #include <utility>
@@ -28,12 +39,14 @@ ClipboardManager::~ClipboardManager()
     stop();
 }
 
-bool ClipboardManager::start()
+bool ClipboardManager::start(bool allowExtendedFormats)
 {
-#ifdef _WIN32
+#ifdef Q_OS_WIN32
     if (m_Impl) {
         return false;
     }
+
+    m_Paused.store(false, std::memory_order_relaxed);
 
     {
         std::lock_guard<std::mutex> lock(m_StartErrorMutex);
@@ -42,7 +55,12 @@ bool ClipboardManager::start()
     }
 
     auto impl = std::make_unique<Impl>();
-    if (!impl->manager.start([](uint32_t formatId, uint64_t totalBytes, int fd) {
+    if (!impl->manager.start([this](uint32_t formatId, uint64_t totalBytes, int fd) {
+            if (m_Paused.load(std::memory_order_relaxed)) {
+                ClipboardManager::closeDescriptor(fd);
+                return;
+            }
+
             int result = LiSendClipboardData(formatId, totalBytes, fd);
             if (result != 0) {
                 SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
@@ -58,20 +76,25 @@ bool ClipboardManager::start()
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                          "Native clipboard startup failed at %s (native error %u)",
                          stage, nativeError);
-        }, [](std::uint32_t format, std::vector<std::uint8_t>&& bytes) {
+        }, [this](std::uint32_t format, std::vector<std::uint8_t>&& bytes) {
+            if (m_Paused.load(std::memory_order_relaxed)) {
+                return false;
+            }
+
             const int result = LiSendClipboardBuffer(format, bytes.data(), bytes.size());
             if (result != 0) {
                 SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                             "Native clipboard buffer could not be queued: %d", result);
             }
             return result == 0;
-        })) {
+        }, productivity::clipboard::StartOptions{allowExtendedFormats, true, true})) {
         return false;
     }
 
     m_Impl = std::move(impl);
     return true;
 #else
+    (void)allowExtendedFormats;
     return false;
 #endif
 }
@@ -93,7 +116,7 @@ std::string ClipboardManager::lastStartError() const
 
 void ClipboardManager::stop()
 {
-#ifdef _WIN32
+#ifdef Q_OS_WIN32
     if (m_Impl) {
         m_Impl->manager.stop();
         const auto stats = m_Impl->manager.telemetry();
@@ -116,12 +139,101 @@ void ClipboardManager::stop()
     }
 #endif
     m_Impl.reset();
+    m_Paused.store(false, std::memory_order_relaxed);
+}
+
+void ClipboardManager::setPaused(bool paused)
+{
+    m_Paused.store(paused, std::memory_order_relaxed);
+}
+
+bool ClipboardManager::isPaused() const
+{
+    return m_Paused.load(std::memory_order_relaxed);
+}
+
+bool ClipboardManager::sendDroppedPaths(const QStringList& paths)
+{
+#ifdef Q_OS_WIN32
+    if (paths.isEmpty() || isPaused()) {
+        return false;
+    }
+
+    std::vector<wchar_t> payload;
+    for (const QString& path : paths) {
+        if (path.isEmpty()) {
+            continue;
+        }
+
+        const QString nativePath = QDir::toNativeSeparators(path);
+        const auto oldSize = payload.size();
+        payload.resize(oldSize + static_cast<std::size_t>(nativePath.size()) + 1);
+        nativePath.toWCharArray(payload.data() + oldSize);
+        payload.back() = L'\0';
+    }
+
+    if (payload.empty()) {
+        return false;
+    }
+
+    // CF_HDROP uses a double-null-terminated UTF-16 path list.
+    payload.push_back(L'\0');
+    const SIZE_T byteCount = sizeof(DROPFILES) + payload.size() * sizeof(wchar_t);
+    HGLOBAL global = GlobalAlloc(GMEM_MOVEABLE, byteCount);
+    if (global == nullptr) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Could not allocate CF_HDROP data");
+        return false;
+    }
+
+    auto* dropFiles = static_cast<DROPFILES*>(GlobalLock(global));
+    if (dropFiles == nullptr) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Could not lock CF_HDROP data (Win32 error %lu)", GetLastError());
+        GlobalFree(global);
+        return false;
+    }
+
+    *dropFiles = DROPFILES{};
+    dropFiles->pFiles = sizeof(DROPFILES);
+    dropFiles->fWide = TRUE;
+    std::copy(payload.begin(), payload.end(), reinterpret_cast<wchar_t*>(dropFiles + 1));
+    GlobalUnlock(global);
+
+    if (!OpenClipboard(nullptr)) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Could not open the clipboard for dropped paths (Win32 error %lu)", GetLastError());
+        GlobalFree(global);
+        return false;
+    }
+
+    bool success = false;
+    if (EmptyClipboard()) {
+        success = SetClipboardData(CF_HDROP, global) != nullptr;
+        if (!success) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Could not publish dropped paths (Win32 error %lu)", GetLastError());
+        }
+    }
+    else {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Could not empty the clipboard for dropped paths (Win32 error %lu)", GetLastError());
+    }
+    CloseClipboard();
+
+    if (!success) {
+        GlobalFree(global);
+    }
+    return success;
+#else
+    (void)paths;
+    return false;
+#endif
 }
 
 bool ClipboardManager::applyRemote(uint32_t formatId, uint64_t totalBytes, int fd)
 {
-#ifdef _WIN32
-    if (m_Impl) {
+#ifdef Q_OS_WIN32
+    if (m_Impl && !isPaused()) {
         return m_Impl->manager.applyRemote(formatId, totalBytes, fd);
     }
 #else
@@ -134,8 +246,8 @@ bool ClipboardManager::applyRemote(uint32_t formatId, uint64_t totalBytes, int f
 
 bool ClipboardManager::applyRemoteBuffer(std::uint32_t format, const void* data, std::size_t length)
 {
-#ifdef _WIN32
-    if (!m_Impl || format != productivity::clipboard::kSnapshotFormatId ||
+#ifdef Q_OS_WIN32
+    if (!m_Impl || isPaused() || format != productivity::clipboard::kSnapshotFormatId ||
             !data || length == 0 || length > productivity::clipboard::kInMemoryStagingMaxBytes) {
         return false;
     }
@@ -161,7 +273,7 @@ bool ClipboardManager::applyRemoteBuffer(std::uint32_t format, const void* data,
 void ClipboardManager::closeDescriptor(int fd)
 {
     if (fd >= 0) {
-#ifdef _WIN32
+#ifdef Q_OS_WIN32
         _close(fd);
 #else
         close(fd);

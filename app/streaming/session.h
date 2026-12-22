@@ -18,6 +18,7 @@
 #include "video/overlaymanager.h"
 
 #include "clipboardmanager.h"
+#include "reconnectpolicy.h"
 
 class Session : public QObject
 {
@@ -53,6 +54,10 @@ public:
 
     void flushWindowEvents();
 
+    void toggleQuickHud();
+    bool isQuickHudVisible() const;
+    bool handleQuickHudKey(SDL_Keycode key);
+
     void setShouldExit(bool quitHostApp = false);
 
 signals:
@@ -77,7 +82,17 @@ private:
 
     void dispatchDeferredCleanup();
 
-    bool startConnectionAsync();
+    // Reconnection attempts log failures instead of queueing error dialogs that
+    // would appear after a later attempt has already succeeded.
+    bool startConnectionAsync(bool reconnecting);
+
+    void generateRemoteInputKey();
+
+    // Returns true once the stream is running again.
+    bool tryReconnect(int errorCode);
+
+    // Returns true if the user asked to stop while we were offline.
+    bool pollReconnectCancelled();
 
     bool validateLaunch(SDL_Window* testWindow);
 
@@ -195,6 +210,15 @@ private:
     int m_FlushingWindowEventsRef;
     QStringList m_LaunchWarnings;
     bool m_ShouldExit;
+
+    bool m_QuickHudVisible = false;
+    bool m_ExtendedClipboardActive = false;
+    bool m_ClipboardPaused = false;
+    QByteArray m_DropStatusMessage;
+    ReconnectPolicy m_ReconnectPolicy;
+    std::atomic<bool> m_Reconnecting{false};
+    std::atomic<bool> m_UserRequestedQuit{false};
+    int m_ReconnectCountdownSeconds = 0;
 
     bool m_AsyncConnectionSuccess;
     int m_PortTestResults;

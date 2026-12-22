@@ -32,6 +32,8 @@
 #define SDL_CODE_CONNECTION_TERMINATED 106
 #define SDL_CODE_CONNECTION_STATUS 120
 
+#include <chrono>
+
 #include <openssl/rand.h>
 
 #include <QCoreApplication>
@@ -107,6 +109,13 @@ void Session::clStageStarting(int stage)
 
 void Session::clStageFailed(int stage, int errorCode)
 {
+    if (s_ActiveSession->m_Reconnecting) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Reconnection failed at %s: %d",
+                    LiGetStageName(stage), errorCode);
+        return;
+    }
+
     // Perform the port test now, while we're on the async connection thread and not blocking the UI.
     unsigned int portFlags = LiGetPortFlagsFromStage(stage);
     if (s_ActiveSession->m_Preferences->detectNetworkBlocking && portFlags != 0) {
@@ -327,10 +336,14 @@ void Session::clClipboardBufferReceived(uint32_t format, const void* data, size_
 
 void Session::stopClipboardManager()
 {
+    SDL_EventState(SDL_DROPFILE, SDL_DISABLE);
+
     // A receive callback must finish before the wrapper destroys the native
     // worker that it is calling into.
     std::lock_guard<std::mutex> lock(m_ClipboardMutex);
     m_ClipboardManager.reset();
+    m_ExtendedClipboardActive = false;
+    m_ClipboardPaused = false;
 }
 
 
@@ -742,7 +755,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
     m_StreamConfig.height = m_Preferences->height;
 #ifdef Q_OS_WIN32
     if (m_Preferences->shareClipboard) {
-        m_StreamConfig.clientFeatures |= LI_FF_CLIPBOARD_V1;
+        m_StreamConfig.clientFeatures |= LI_FF_CLIPBOARD_V1 | LI_FF_CLIPBOARD_EXT_FORMATS_V1;
     }
 #endif
     if (m_Preferences->spanAllDisplays) {
@@ -787,11 +800,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
                 "Video bitrate: %d kbps",
                 m_StreamConfig.bitrate);
 
-    RAND_bytes(reinterpret_cast<unsigned char*>(m_StreamConfig.remoteInputAesKey),
-               sizeof(m_StreamConfig.remoteInputAesKey));
-
-    // Only the first 4 bytes are populated in the RI key IV
-    RAND_bytes(reinterpret_cast<unsigned char*>(m_StreamConfig.remoteInputAesIv), 4);
+    generateRemoteInputKey();
 
     switch (m_Preferences->audioConfig)
     {
@@ -1727,10 +1736,107 @@ void Session::notifyMouseEmulationMode(bool enabled)
     updateStatusOverlay();
 }
 
+void Session::generateRemoteInputKey()
+{
+    RAND_bytes(reinterpret_cast<unsigned char*>(m_StreamConfig.remoteInputAesKey),
+               sizeof(m_StreamConfig.remoteInputAesKey));
+
+    // Only the first 4 bytes are populated in the RI key IV
+    RAND_bytes(reinterpret_cast<unsigned char*>(m_StreamConfig.remoteInputAesIv), 4);
+}
+
+void Session::toggleQuickHud()
+{
+    m_QuickHudVisible = !m_QuickHudVisible;
+    updateStatusOverlay();
+}
+
+bool Session::isQuickHudVisible() const
+{
+    return m_QuickHudVisible;
+}
+
+bool Session::handleQuickHudKey(SDL_Keycode key)
+{
+    if (!m_QuickHudVisible) {
+        return false;
+    }
+
+    if (key == SDLK_ESCAPE) {
+        m_QuickHudVisible = false;
+        updateStatusOverlay();
+        return true;
+    }
+
+    if (key < SDLK_1 || key > SDLK_6) {
+        return false;
+    }
+
+    m_QuickHudVisible = false;
+    switch (key) {
+    case SDLK_1:
+        m_InputHandler->performSpecialKeyCombo(SdlInputHandler::KeyComboToggleMouseMode);
+        break;
+    case SDLK_2:
+    {
+        std::lock_guard<std::mutex> lock(m_ClipboardMutex);
+        if (m_ClipboardManager) {
+            m_ClipboardPaused = !m_ClipboardPaused;
+            m_ClipboardManager->setPaused(m_ClipboardPaused);
+        }
+        break;
+    }
+    case SDLK_3:
+        m_InputHandler->performSpecialKeyCombo(SdlInputHandler::KeyComboToggleStatsOverlay);
+        break;
+    case SDLK_4:
+        m_InputHandler->performSpecialKeyCombo(SdlInputHandler::KeyComboToggleFullScreen);
+        break;
+    case SDLK_5:
+        m_InputHandler->performSpecialKeyCombo(SdlInputHandler::KeyComboToggleMinimize);
+        break;
+    case SDLK_6:
+        m_InputHandler->performSpecialKeyCombo(SdlInputHandler::KeyComboQuit);
+        break;
+    }
+
+    updateStatusOverlay();
+    return true;
+}
+
 void Session::updateStatusOverlay()
 {
+    QByteArray dynamicText;
+    if (m_QuickHudVisible) {
+        const char* clipboardState = m_ClipboardManager && !m_ClipboardPaused ? "ON" : "OFF";
+        dynamicText = QStringLiteral(
+                    "SecondDesk HUD [Clipboard: %1 | Ext: %2 | Multi-Display: %3]\n"
+                    "[1] Mouse Mode  [2] Pause/Resume Clipboard  [3] Stats  [4] Fullscreen\n"
+                    "[5] Minimize  [6] Disconnect  [Esc] Close")
+                .arg(clipboardState, m_ExtendedClipboardActive ? "ON" : "OFF",
+                     m_CombinedDisplayActive ? "ON" : "OFF").toUtf8();
+    }
+    else if (m_Reconnecting) {
+        const QString progress = QStringLiteral("(attempt %1/%2), press Esc to cancel")
+                .arg(m_ReconnectPolicy.attempt())
+                .arg(ReconnectPolicy::k_MaxAttempts);
+        dynamicText = (m_ReconnectCountdownSeconds > 0 ?
+                    QStringLiteral("Connection lost - reconnecting in %1s %2")
+                        .arg(m_ReconnectCountdownSeconds).arg(progress) :
+                    QStringLiteral("Connection lost - reconnecting now %1").arg(progress)).toUtf8();
+
+        // The overlay is drawn with video frames, which stop when we disconnect
+        SDL_SetWindowTitle(m_Window, dynamicText.constData());
+    }
+
     const char* text = nullptr;
-    if (m_MouseEmulationRefCount > 0) {
+    if (!dynamicText.isEmpty()) {
+        text = dynamicText.constData();
+    }
+    else if (!m_DropStatusMessage.isEmpty()) {
+        text = m_DropStatusMessage.constData();
+    }
+    else if (m_MouseEmulationRefCount > 0) {
         text = "Gamepad mouse mode active\nLong press Start to deactivate";
     }
     else if (!m_StreamStartWarning.isEmpty()) {
@@ -1750,24 +1856,142 @@ void Session::updateStatusOverlay()
 class AsyncConnectionStartThread : public QThread
 {
 public:
-    AsyncConnectionStartThread(Session* session) :
+    AsyncConnectionStartThread(Session* session, bool reconnecting = false) :
         QThread(nullptr),
-        m_Session(session)
+        m_Session(session),
+        m_IsReconnecting(reconnecting)
     {
         setObjectName("Async Conn Start");
     }
 
     void run() override
     {
-        m_Session->m_AsyncConnectionSuccess = m_Session->startConnectionAsync();
+        m_Session->m_AsyncConnectionSuccess = m_Session->startConnectionAsync(m_IsReconnecting);
     }
 
     Session* m_Session;
+    bool m_IsReconnecting;
 };
 
-// Called in a non-main thread
-bool Session::startConnectionAsync()
+static uint64_t getMonotonicMs()
 {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool Session::pollReconnectCancelled()
+{
+    SDL_PumpEvents();
+
+    // Take only the events that can cancel. Window and controller events stay
+    // queued for the main loop to process after we reconnect.
+    SDL_Event event;
+    while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_QUIT, SDL_QUIT) > 0) {
+        m_UserRequestedQuit = true;
+    }
+    while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_KEYDOWN, SDL_KEYUP) > 0) {
+        if (event.type == SDL_KEYDOWN && event.key.keysym.sym == SDLK_ESCAPE) {
+            m_UserRequestedQuit = true;
+        }
+    }
+
+    // Don't replay mouse input made against a frozen picture
+    SDL_FlushEvents(SDL_MOUSEMOTION, SDL_MOUSEWHEEL);
+
+    return m_UserRequestedQuit;
+}
+
+bool Session::tryReconnect(int errorCode)
+{
+    if (!m_Preferences->autoReconnect || m_UserRequestedQuit ||
+            !m_ReconnectPolicy.onTerminated(errorCode, getMonotonicMs())) {
+        return false;
+    }
+
+    const QByteArray windowTitle = SDL_GetWindowTitle(m_Window);
+    m_Reconnecting = true;
+    m_QuickHudVisible = false;
+    m_DropStatusMessage.clear();
+    m_InputHandler->raiseAllKeys();
+    m_InputHandler->releaseAllEmulatedMouseButtons();
+
+    bool connected = false;
+    int delayMs;
+    while (!connected && !m_UserRequestedQuit &&
+           (delayMs = m_ReconnectPolicy.beginAttempt()) >= 0) {
+        QElapsedTimer delay;
+        delay.start();
+        while (!pollReconnectCancelled() && delay.elapsed() < delayMs) {
+            const int remainingSeconds = (delayMs - static_cast<int>(delay.elapsed()) + 999) / 1000;
+            if (m_ReconnectCountdownSeconds != remainingSeconds) {
+                m_ReconnectCountdownSeconds = remainingSeconds;
+                updateStatusOverlay();
+            }
+            SDL_Delay(20);
+        }
+        m_ReconnectCountdownSeconds = 0;
+        if (m_UserRequestedQuit) {
+            break;
+        }
+        updateStatusOverlay();
+
+        // Release everything tied to the old connection. After a failed attempt
+        // there is nothing left to release and these calls do nothing.
+        stopClipboardManager();
+        SDL_LockMutex(m_DecoderLock);
+        delete m_VideoDecoder;
+        m_VideoDecoder = nullptr;
+        SDL_UnlockMutex(m_DecoderLock);
+        LiStopConnection();
+
+        m_ConnectionPoor = false;
+        m_StreamStartWarning.clear();
+        m_CombinedDisplayActive = false;
+        m_InputHandler->setCombinedDisplayMode(false, m_StreamConfig.width, m_StreamConfig.height);
+
+        // The message counters used as AES-GCM nonces restart with each
+        // connection, so the key must never be reused.
+        generateRemoteInputKey();
+
+        AsyncConnectionStartThread thread(this, true);
+        thread.start();
+        while (!thread.wait(20)) {
+            if (pollReconnectCancelled()) {
+                // LiStartConnection() clears earlier interrupts, so keep asking
+                LiInterruptConnection();
+            }
+        }
+        connected = m_AsyncConnectionSuccess && !m_UserRequestedQuit;
+    }
+
+    m_Reconnecting = false;
+    SDL_SetWindowTitle(m_Window, windowTitle.constData());
+
+    if (connected) {
+        m_ReconnectPolicy.onConnected(getMonotonicMs());
+
+        // Ask the main loop to create a decoder for the new stream
+        SDL_Event event = {};
+        event.type = SDL_RENDER_DEVICE_RESET;
+        SDL_PushEvent(&event);
+    }
+    updateStatusOverlay();
+    return connected;
+}
+
+// Called in a non-main thread
+bool Session::startConnectionAsync(bool reconnecting)
+{
+    const auto reportError = [this, reconnecting](const QString& text) {
+        if (reconnecting) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Reconnection failed: %s", qPrintable(text));
+        }
+        else {
+            emit displayLaunchError(text);
+        }
+    };
+
     NvAddress activeAddress;
     uint16_t activeHttpsPort = 0;
     QSslCertificate serverCert;
@@ -1821,7 +2045,8 @@ bool Session::startConnectionAsync()
 
     // The UI should have ensured the old game was already quit
     // if we decide to stream a different game.
-    Q_ASSERT(currentGameId == 0 ||
+    Q_ASSERT(reconnecting ||
+             currentGameId == 0 ||
              currentGameId == m_App.id);
 
     QString rtspSessionUrl;
@@ -1833,6 +2058,15 @@ bool Session::startConnectionAsync()
                     !isNvidiaServerSoftware,
                     nullptr,
                     isCaTrusted);
+        if (reconnecting) {
+            // Polling is stopped while streaming, so our saved state predates
+            // this session. The host refuses to launch an app that is running.
+            currentGameId = http.getCurrentGame(http.getServerInfo(NvHTTP::NVLL_ERROR, true));
+            if (currentGameId != 0 && currentGameId != m_App.id) {
+                reportError(tr("Host returned error: %1").arg(tr("Another app is running")));
+                return false;
+            }
+        }
         http.startApp(currentGameId != 0 ? "resume" : "launch",
                       isNvidiaServerSoftware,
                       m_App.id, &m_StreamConfig,
@@ -1842,10 +2076,10 @@ bool Session::startConnectionAsync()
                       !m_Preferences->multiController,
                       rtspSessionUrl);
     } catch (const GfeHttpResponseException& e) {
-        emit displayLaunchError(tr("Host returned error: %1").arg(e.toQString()));
+        reportError(tr("Host returned error: %1").arg(e.toQString()));
         return false;
     } catch (const QtNetworkReplyException& e) {
-        emit displayLaunchError(e.toQString());
+        reportError(e.toQString());
         return false;
     }
 
@@ -1959,9 +2193,12 @@ bool Session::startConnectionAsync()
 #ifdef Q_OS_WIN32
     if (m_Preferences->shareClipboard) {
         if (LiIsClipboardNegotiated()) {
+            const bool extendedFormats = LiIsClipboardExtendedFormatsNegotiated();
             std::lock_guard<std::mutex> lock(m_ClipboardMutex);
             m_ClipboardManager = std::make_unique<ClipboardManager>();
-            if (m_ClipboardManager->start()) {
+            if (m_ClipboardManager->start(extendedFormats)) {
+                m_ExtendedClipboardActive = extendedFormats;
+                SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
                 SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Encrypted native clipboard sync active");
             }
             else {
@@ -1987,7 +2224,9 @@ bool Session::startConnectionAsync()
         m_StreamStartWarning += warning;
     }
 
-    emit connectionStarted();
+    if (!reconnecting) {
+        emit connectionStarted();
+    }
     return true;
 }
 
@@ -2045,6 +2284,8 @@ void Session::start()
 
 void Session::interrupt()
 {
+    m_UserRequestedQuit.store(true, std::memory_order_relaxed);
+
     // Stop any connection in progress
     LiInterruptConnection();
 
@@ -2114,6 +2355,7 @@ void Session::exec()
     // we've emitted from the async connection thread.
     QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     QCoreApplication::sendPostedEvents();
+    m_ReconnectPolicy.onConnected(getMonotonicMs());
 
     int x, y, width, height;
     if (m_CombinedDisplayActive) {
@@ -2333,6 +2575,7 @@ void Session::exec()
     StreamUtils::enterAsyncLoggingMode();
 
     QElapsedTimer streamWarningTimer;
+    QElapsedTimer dropStatusTimer;
 
     // Hijack this thread to be the SDL main thread. We have to do this
     // because we want to suspend all Qt processing until the stream is over.
@@ -2341,6 +2584,11 @@ void Session::exec()
         if (streamWarningTimer.isValid() && streamWarningTimer.hasExpired(5000)) {
             streamWarningTimer.invalidate();
             m_StreamStartWarning.clear();
+            updateStatusOverlay();
+        }
+        if (dropStatusTimer.isValid() && dropStatusTimer.hasExpired(3000)) {
+            dropStatusTimer.invalidate();
+            m_DropStatusMessage.clear();
             updateStatusOverlay();
         }
 
@@ -2375,14 +2623,73 @@ void Session::exec()
             continue;
         }
 #endif
+        if (event.type == SDL_DROPFILE) {
+            QStringList droppedPaths;
+            bool haveBufferedEvent = false;
+            for (;;) {
+                if (event.drop.file != nullptr) {
+                    const QString path = QString::fromUtf8(event.drop.file);
+                    if (!path.isEmpty()) {
+                        droppedPaths.append(path);
+                    }
+                }
+                SDL_free(event.drop.file);
+
+                if (!SDL_PollEvent(&event)) {
+                    break;
+                }
+                if (event.type != SDL_DROPFILE) {
+                    haveBufferedEvent = true;
+                    break;
+                }
+            }
+
+            bool synced = false;
+            {
+                std::lock_guard<std::mutex> lock(m_ClipboardMutex);
+                if (m_ClipboardManager) {
+                    synced = m_ClipboardManager->sendDroppedPaths(droppedPaths);
+                }
+            }
+            if (synced) {
+                m_DropStatusMessage = tr("Synced %1 dropped item(s) to host clipboard — press Ctrl+V on host")
+                        .arg(droppedPaths.size()).toUtf8();
+                dropStatusTimer.restart();
+                updateStatusOverlay();
+            }
+
+            if (!haveBufferedEvent) {
+                presence.runCallbacks();
+                continue;
+            }
+        }
+
         switch (event.type) {
         case SDL_QUIT:
+            m_UserRequestedQuit.store(true, std::memory_order_relaxed);
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "Quit event received");
             goto DispatchDeferredCleanup;
 
         case SDL_USEREVENT:
             switch (event.user.code) {
+            case SDL_CODE_CONNECTION_TERMINATED:
+            {
+                const int errorCode = static_cast<int>(reinterpret_cast<intptr_t>(event.user.data1));
+                if (!tryReconnect(errorCode)) {
+                    if (!m_UserRequestedQuit) {
+                        handleConnectionTerminated(errorCode);
+                    }
+                    goto DispatchDeferredCleanup;
+                }
+                if (m_StreamStartWarning.isEmpty()) {
+                    streamWarningTimer.invalidate();
+                }
+                else {
+                    streamWarningTimer.start();
+                }
+                break;
+            }
             case SDL_CODE_CONNECTION_STATUS:
                 m_ConnectionPoor = reinterpret_cast<intptr_t>(event.user.data1) == CONN_STATUS_POOR;
                 updateStatusOverlay();
@@ -2395,9 +2702,6 @@ void Session::exec()
             case SDL_CODE_FLUSH_WINDOW_EVENT_BARRIER:
                 m_FlushingWindowEventsRef--;
                 break;
-            case SDL_CODE_CONNECTION_TERMINATED:
-                handleConnectionTerminated(static_cast<int>(reinterpret_cast<intptr_t>(event.user.data1)));
-                goto DispatchDeferredCleanup;
             case SDL_CODE_GAMECONTROLLER_RUMBLE:
                 m_InputHandler->rumble((uint16_t)(uintptr_t)event.user.data1,
                                        (uint16_t)((uintptr_t)event.user.data2 >> 16),
@@ -2715,6 +3019,9 @@ void Session::exec()
     }
 
 DispatchDeferredCleanup:
+    m_QuickHudVisible = false;
+    m_ReconnectCountdownSeconds = 0;
+
     // Switch back to synchronous logging mode
     StreamUtils::exitAsyncLoggingMode();
 

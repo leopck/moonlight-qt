@@ -790,7 +790,123 @@ int main() {
     }
   }
 
-  std::cout << "PASS: Moonlight MSVC native Win32 clipboard smoke tests (8/8)\n";
+  // 9. RC6 legacy mode filters SVG and XML Spreadsheet but keeps exact text.
+  {
+    using productivity::clipboard::kSnapshotFormatId;
+    const UINT svgFmt = RegisterClipboardFormatW(L"image/svg+xml");
+    const UINT sheetFmt = RegisterClipboardFormatW(L"XML Spreadsheet");
+    const Bytes text = wideBytes(L"Legacy peer text \u03bb");
+    const Bytes svg{'<', 's', 'v', 'g', '/', '>'};
+    const Bytes sheet{'<', 'W', 'o', 'r', 'k', 'b', 'o', 'o', 'k', '/', '>'};
+    const Bytes textOnlyWire = snapshotWire({{1, text}});
+    productivity::clipboard::StartOptions options;
+    options.allowExtendedFormats = false;
+
+    Manager source;
+    Outbox outbound;
+    if (svgFmt == 0 || sheetFmt == 0 ||
+        !source.start(
+            [&](std::uint32_t f, std::uint64_t t, int fd) { outbound.capture(f, t, fd); },
+            {}, logStartFailure, {}, options)) {
+      std::cerr << "FAIL [9]: legacy source.start()\n";
+      return 54;
+    }
+    if (!writeClipboardFormats({{CF_UNICODETEXT, text}, {svgFmt, svg}, {sheetFmt, sheet}})) {
+      std::cerr << "FAIL [9]: writeClipboardFormats()\n";
+      return 55;
+    }
+    if (!outbound.waitForCapture(std::chrono::seconds(5)) ||
+        outbound.format != kSnapshotFormatId || *outbound.captured != textOnlyWire) {
+      std::cerr << "FAIL [9]: extended formats were not filtered correctly\n";
+      return 56;
+    }
+    source.stop();
+  }
+
+  // 10. RC6 skips unknown kind 42, then applies the following Unicode entry.
+  {
+    using productivity::clipboard::kSnapshotFormatId;
+    writeClipboardFormats({});
+    Manager receiver;
+    Outbox echo;
+    if (!receiver.start(
+            [&](std::uint32_t f, std::uint64_t t, int fd) { echo.capture(f, t, fd); },
+            {}, logStartFailure)) {
+      std::cerr << "FAIL [10]: receiver.start()\n";
+      return 57;
+    }
+    const Bytes unknown{'u', 'n', 'k', 'n', 'o', 'w', 'n', '-', '4', '2'};
+    const Bytes text = wideBytes(L"Text after unknown kind 42");
+    const Bytes wire = snapshotWire({{42, unknown}, {1, text}});
+    if (!receiver.applyRemoteBuffer(kSnapshotFormatId, wire)) {
+      std::cerr << "FAIL [10]: applyRemoteBuffer() rejected unknown-kind snapshot\n";
+      return 58;
+    }
+    bool matched = false;
+    for (int i = 0; i < 100; ++i) {
+      if (readClipboardFormat(CF_UNICODETEXT) == text) {
+        matched = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (!matched || receiver.telemetry().applyCount != 1) {
+      std::cerr << "FAIL [10]: text after unknown kind did not land\n";
+      return 59;
+    }
+    if (echo.waitForCapture(std::chrono::milliseconds(150))) {
+      std::cerr << "FAIL [10]: unknown-kind apply triggered outbound echo\n";
+      return 60;
+    }
+    receiver.stop();
+  }
+
+  // 11. Read-only mode rejects buffer and fd applies without changing local text.
+  {
+    using productivity::clipboard::kSnapshotFormatId;
+    const Bytes localText = wideBytes(L"Local read-only baseline");
+    const Bytes remoteText = wideBytes(L"Remote write must not land");
+    if (!writeClipboardFormats({{CF_UNICODETEXT, localText}})) {
+      std::cerr << "FAIL [11]: local clipboard baseline\n";
+      return 61;
+    }
+    productivity::clipboard::StartOptions options;
+    options.allowRemoteApply = false;
+    Manager receiver;
+    Outbox outbound;
+    if (!receiver.start(
+            [&](std::uint32_t f, std::uint64_t t, int fd) { outbound.capture(f, t, fd); },
+            {}, logStartFailure, {}, options)) {
+      std::cerr << "FAIL [11]: read-only receiver.start()\n";
+      return 62;
+    }
+    const Bytes wire = snapshotWire({{1, remoteText}});
+    if (receiver.applyRemoteBuffer(kSnapshotFormatId, wire)) {
+      std::cerr << "FAIL [11]: read-only mode accepted a buffer\n";
+      return 63;
+    }
+    const int fd = makeTempFd(wire, L"read-only");
+    if (fd < 0) {
+      std::cerr << "FAIL [11]: makeTempFd()\n";
+      return 64;
+    }
+    const bool accepted = receiver.applyRemote(kSnapshotFormatId, wire.size(), fd);
+    const __int64 closedProbe = _lseeki64(fd, 0, SEEK_CUR);
+    if (accepted || closedProbe != -1) {
+      std::cerr << "FAIL [11]: read-only fd was accepted or left open\n";
+      return 65;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    if (readClipboardFormat(CF_UNICODETEXT) != localText ||
+        receiver.telemetry().applyCount != 0 ||
+        outbound.waitForCapture(std::chrono::milliseconds(1))) {
+      std::cerr << "FAIL [11]: rejected remote snapshot changed local clipboard\n";
+      return 66;
+    }
+    receiver.stop();
+  }
+
+  std::cout << "PASS: Moonlight MSVC native Win32 clipboard smoke tests (11/11)\n";
   return 0;
 }
 #else

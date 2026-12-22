@@ -54,6 +54,9 @@
 #define SER_RENDERER "renderer"
 #define SER_SPANALLDISPLAYS "spanalldisplays"
 #define SER_SHARECLIPBOARD "shareclipboard"
+#define SER_HOTKEYMODIFIERS "hotkeymodifiers"
+#define SER_ENABLESINGLEKEYHUD "enablesinglekeyhud"
+#define SER_AUTORECONNECT "autoreconnect"
 
 #define CURRENT_DEFAULT_VER 2
 
@@ -141,6 +144,10 @@ void StreamingPreferences::reload()
     absoluteTouchMode = settings.value(SER_ABSTOUCHMODE, true).toBool();
     spanAllDisplays = settings.value(SER_SPANALLDISPLAYS, false).toBool();
     shareClipboard = settings.value(SER_SHARECLIPBOARD, false).toBool();
+    hotkeyModifiers = static_cast<HotkeyModifiers>(settings.value(SER_HOTKEYMODIFIERS,
+                                                    static_cast<int>(HotkeyModifiers::HM_CTRL_ALT_SHIFT)).toInt());
+    enableSingleKeyHud = settings.value(SER_ENABLESINGLEKEYHUD, true).toBool();
+    autoReconnect = settings.value(SER_AUTORECONNECT, true).toBool();
     framePacing = settings.value(SER_FRAMEPACING, false).toBool();
     connectionWarnings = settings.value(SER_CONNWARNINGS, true).toBool();
     configurationWarnings = settings.value(SER_CONFWARNINGS, true).toBool();
@@ -368,6 +375,9 @@ void StreamingPreferences::save()
     settings.setValue(SER_KEEPAWAKE, keepAwake);
     settings.setValue(SER_SPANALLDISPLAYS, spanAllDisplays);
     settings.setValue(SER_SHARECLIPBOARD, shareClipboard);
+    settings.setValue(SER_HOTKEYMODIFIERS, static_cast<int>(hotkeyModifiers));
+    settings.setValue(SER_ENABLESINGLEKEYHUD, enableSingleKeyHud);
+    settings.setValue(SER_AUTORECONNECT, autoReconnect);
 }
 
 int StreamingPreferences::getDefaultBitrate(int width, int height, int fps, bool yuv444)
