@@ -30,6 +30,7 @@
 #define SDL_CODE_GAMECONTROLLER_SET_CONTROLLER_LED 104
 #define SDL_CODE_GAMECONTROLLER_SET_ADAPTIVE_TRIGGERS 105
 #define SDL_CODE_CONNECTION_STATUS 106
+#define SDL_CODE_CONNECTION_TERMINATED 107
 
 #include <openssl/rand.h>
 
@@ -104,8 +105,17 @@ void Session::clConnectionTerminated(int errorCode)
     unsigned int portFlags = LiGetPortFlagsFromTerminationErrorCode(errorCode);
     s_ActiveSession->m_PortTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
 
-    // Display the termination dialog if this was not intended
-    switch (errorCode) {
+    const bool shouldReconnect = errorCode != ML_ERROR_GRACEFUL_TERMINATION &&
+            s_ActiveSession->m_Preferences->autoReconnect &&
+            !s_ActiveSession->m_UserRequestedQuit.load(std::memory_order_relaxed) &&
+            s_ActiveSession->m_ReconnectAttempt.load(std::memory_order_relaxed) < 4;
+    s_ActiveSession->m_ConnectionTerminationCount.fetch_add(1, std::memory_order_relaxed);
+    if (errorCode != ML_ERROR_GRACEFUL_TERMINATION) {
+        s_ActiveSession->m_UnexpectedTermination = true;
+    }
+
+    // Retry transient failures in the SDL loop instead of leaving the session.
+    if (!shouldReconnect) switch (errorCode) {
     case ML_ERROR_GRACEFUL_TERMINATION:
         break;
 
@@ -151,10 +161,11 @@ void Session::clConnectionTerminated(int errorCode)
                  "Connection terminated: %d",
                  errorCode);
 
-    // Push a quit event to the main loop
-    SDL_Event event;
-    event.type = SDL_QUIT;
-    event.quit.timestamp = SDL_GetTicks();
+    // The SDL loop decides whether to retry or tear down.
+    SDL_Event event = {};
+    event.type = SDL_USEREVENT;
+    event.user.code = SDL_CODE_CONNECTION_TERMINATED;
+    event.user.data1 = reinterpret_cast<void*>(static_cast<intptr_t>(errorCode));
     SDL_PushEvent(&event);
 }
 
@@ -295,10 +306,14 @@ void Session::clClipboardBufferReceived(uint32_t format, const void* data, size_
 
 void Session::stopClipboardManager()
 {
+    SDL_EventState(SDL_DROPFILE, SDL_DISABLE);
+
     // A receive callback must finish before the wrapper destroys the native
     // worker that it is calling into.
     std::lock_guard<std::mutex> lock(m_ClipboardMutex);
     m_ClipboardManager.reset();
+    m_ExtendedClipboardActive = false;
+    m_ClipboardPaused = false;
 }
 
 
@@ -687,7 +702,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
     m_StreamConfig.height = m_Preferences->height;
 #ifdef Q_OS_WIN32
     if (m_Preferences->shareClipboard) {
-        m_StreamConfig.clientFeatures |= LI_FF_CLIPBOARD_V1;
+        m_StreamConfig.clientFeatures |= LI_FF_CLIPBOARD_V1 | LI_FF_CLIPBOARD_EXT_FORMATS_V1;
     }
 #endif
     if (m_Preferences->spanAllDisplays) {
@@ -1629,10 +1644,92 @@ void Session::notifyMouseEmulationMode(bool enabled)
     updateStatusOverlay();
 }
 
+void Session::toggleQuickHud()
+{
+    m_QuickHudVisible = !m_QuickHudVisible;
+    updateStatusOverlay();
+}
+
+bool Session::isQuickHudVisible() const
+{
+    return m_QuickHudVisible;
+}
+
+bool Session::handleQuickHudKey(SDL_Keycode key)
+{
+    if (!m_QuickHudVisible) {
+        return false;
+    }
+
+    if (key == SDLK_ESCAPE) {
+        m_QuickHudVisible = false;
+        updateStatusOverlay();
+        return true;
+    }
+
+    if (key < SDLK_1 || key > SDLK_6) {
+        return false;
+    }
+
+    m_QuickHudVisible = false;
+    switch (key) {
+    case SDLK_1:
+        m_InputHandler->performSpecialKeyCombo(SdlInputHandler::KeyComboToggleMouseMode);
+        break;
+    case SDLK_2:
+    {
+        std::lock_guard<std::mutex> lock(m_ClipboardMutex);
+        if (m_ClipboardManager) {
+            m_ClipboardPaused = !m_ClipboardPaused;
+            m_ClipboardManager->setPaused(m_ClipboardPaused);
+        }
+        break;
+    }
+    case SDLK_3:
+        m_InputHandler->performSpecialKeyCombo(SdlInputHandler::KeyComboToggleStatsOverlay);
+        break;
+    case SDLK_4:
+        m_InputHandler->performSpecialKeyCombo(SdlInputHandler::KeyComboToggleFullScreen);
+        break;
+    case SDLK_5:
+        m_InputHandler->performSpecialKeyCombo(SdlInputHandler::KeyComboToggleMinimize);
+        break;
+    case SDLK_6:
+        m_InputHandler->performSpecialKeyCombo(SdlInputHandler::KeyComboQuit);
+        break;
+    }
+
+    updateStatusOverlay();
+    return true;
+}
+
 void Session::updateStatusOverlay()
 {
+    QByteArray dynamicText;
+    if (m_QuickHudVisible) {
+        const char* clipboardState = m_ClipboardManager && !m_ClipboardPaused ? "ON" : "OFF";
+        dynamicText = QStringLiteral(
+                    "SecondDesk HUD [Clipboard: %1 | Ext: %2 | Multi-Display: %3]\n"
+                    "[1] Mouse Mode  [2] Pause/Resume Clipboard  [3] Stats  [4] Fullscreen\n"
+                    "[5] Minimize  [6] Disconnect  [Esc] Close")
+                .arg(clipboardState, m_ExtendedClipboardActive ? "ON" : "OFF",
+                     m_CombinedDisplayActive ? "ON" : "OFF").toUtf8();
+    }
+    else if (m_ReconnectCountdownSeconds > 0) {
+        dynamicText = QStringLiteral(
+                    "Connection lost — reconnecting in %1s (attempt %2/4), press Esc to cancel")
+                .arg(m_ReconnectCountdownSeconds)
+                .arg(m_ReconnectAttempt.load(std::memory_order_relaxed)).toUtf8();
+    }
+
     const char* text = nullptr;
-    if (m_MouseEmulationRefCount > 0) {
+    if (!dynamicText.isEmpty()) {
+        text = dynamicText.constData();
+    }
+    else if (!m_DropStatusMessage.isEmpty()) {
+        text = m_DropStatusMessage.constData();
+    }
+    else if (m_MouseEmulationRefCount > 0) {
         text = "Gamepad mouse mode active\nLong press Start to deactivate";
     }
     else if (!m_StreamStartWarning.isEmpty()) {
@@ -1647,6 +1744,79 @@ void Session::updateStatusOverlay()
         m_OverlayManager.updateOverlayText(Overlay::OverlayStatusUpdate, text);
     }
     m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, text != nullptr);
+}
+
+bool Session::handleConnectionTerminated(int errorCode)
+{
+    if (errorCode == ML_ERROR_GRACEFUL_TERMINATION ||
+            m_UserRequestedQuit.load(std::memory_order_relaxed) ||
+            !m_Preferences->autoReconnect ||
+            m_ReconnectAttempt.load(std::memory_order_relaxed) >= 4) {
+        return false;
+    }
+
+    const int attempt = m_ReconnectAttempt.fetch_add(1, std::memory_order_relaxed) + 1;
+    const int delayMs = 1000 << (attempt - 1);
+    m_QuickHudVisible = false;
+    m_DropStatusMessage.clear();
+    SDL_EventState(SDL_DROPFILE, SDL_DISABLE);
+
+    QElapsedTimer reconnectDelay;
+    reconnectDelay.start();
+    while (reconnectDelay.elapsed() < delayMs &&
+           !m_UserRequestedQuit.load(std::memory_order_relaxed)) {
+        const int remainingMs = delayMs - static_cast<int>(reconnectDelay.elapsed());
+        const int remainingSeconds = (remainingMs + 999) / 1000;
+        if (m_ReconnectCountdownSeconds != remainingSeconds) {
+            m_ReconnectCountdownSeconds = remainingSeconds;
+            updateStatusOverlay();
+        }
+
+        SDL_Event retryEvent;
+        if (!SDL_WaitEventTimeout(&retryEvent, SDL_min(remainingMs, 100))) {
+            continue;
+        }
+
+        if (retryEvent.type == SDL_QUIT ||
+                (retryEvent.type == SDL_KEYDOWN && retryEvent.key.keysym.sym == SDLK_ESCAPE)) {
+            m_UserRequestedQuit.store(true, std::memory_order_relaxed);
+        }
+        else if (retryEvent.type == SDL_DROPFILE) {
+            SDL_free(retryEvent.drop.file);
+        }
+    }
+
+    m_ReconnectCountdownSeconds = 0;
+    if (m_UserRequestedQuit.load(std::memory_order_relaxed)) {
+        m_UnexpectedTermination = false;
+        updateStatusOverlay();
+        return false;
+    }
+
+    // Stop the old connection before common-c can accept a new one.
+    stopClipboardManager();
+    m_InputHandler->raiseAllKeys();
+    SDL_LockMutex(m_DecoderLock);
+    delete m_VideoDecoder;
+    m_VideoDecoder = nullptr;
+    SDL_UnlockMutex(m_DecoderLock);
+    LiStopConnection();
+
+    m_ConnectionPoor = false;
+    m_StreamStartWarning.clear();
+    m_CombinedDisplayActive = false;
+    m_InputHandler->setCombinedDisplayMode(false, m_StreamConfig.width, m_StreamConfig.height);
+    const unsigned int terminationCount = m_ConnectionTerminationCount.load(std::memory_order_relaxed);
+    m_AsyncConnectionSuccess = startConnectionAsync();
+
+    // A termination that raced with startup owns the next retry attempt.
+    if (m_AsyncConnectionSuccess &&
+            terminationCount == m_ConnectionTerminationCount.load(std::memory_order_relaxed)) {
+        m_ReconnectAttempt.store(0, std::memory_order_relaxed);
+        m_UnexpectedTermination = false;
+    }
+    updateStatusOverlay();
+    return m_AsyncConnectionSuccess;
 }
 
 class AsyncConnectionStartThread : public QThread
@@ -1824,9 +1994,12 @@ bool Session::startConnectionAsync()
 #ifdef Q_OS_WIN32
     if (m_Preferences->shareClipboard) {
         if (LiIsClipboardNegotiated()) {
+            const bool extendedFormats = LiIsClipboardExtendedFormatsNegotiated();
             std::lock_guard<std::mutex> lock(m_ClipboardMutex);
             m_ClipboardManager = std::make_unique<ClipboardManager>();
-            if (m_ClipboardManager->start()) {
+            if (m_ClipboardManager->start(extendedFormats)) {
+                m_ExtendedClipboardActive = extendedFormats;
+                SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
                 SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Encrypted native clipboard sync active");
             }
             else {
@@ -1907,6 +2080,8 @@ void Session::start()
 
 void Session::interrupt()
 {
+    m_UserRequestedQuit.store(true, std::memory_order_relaxed);
+
     // Stop any connection in progress
     LiInterruptConnection();
 
@@ -1934,6 +2109,7 @@ void Session::exec()
     // we've emitted from the async connection thread.
     QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     QCoreApplication::sendPostedEvents();
+    m_ReconnectAttempt.store(0, std::memory_order_relaxed);
 
     int x, y, width, height;
     if (m_CombinedDisplayActive) {
@@ -2156,6 +2332,7 @@ void Session::exec()
     StreamUtils::enterAsyncLoggingMode();
 
     QElapsedTimer streamWarningTimer;
+    QElapsedTimer dropStatusTimer;
 
     // Hijack this thread to be the SDL main thread. We have to do this
     // because we want to suspend all Qt processing until the stream is over.
@@ -2164,6 +2341,11 @@ void Session::exec()
         if (streamWarningTimer.isValid() && streamWarningTimer.hasExpired(5000)) {
             streamWarningTimer.invalidate();
             m_StreamStartWarning.clear();
+            updateStatusOverlay();
+        }
+        if (dropStatusTimer.isValid() && dropStatusTimer.hasExpired(3000)) {
+            dropStatusTimer.invalidate();
+            m_DropStatusMessage.clear();
             updateStatusOverlay();
         }
 
@@ -2198,14 +2380,68 @@ void Session::exec()
             continue;
         }
 #endif
+        if (event.type == SDL_DROPFILE) {
+            QStringList droppedPaths;
+            bool haveBufferedEvent = false;
+            for (;;) {
+                if (event.drop.file != nullptr) {
+                    const QString path = QString::fromUtf8(event.drop.file);
+                    if (!path.isEmpty()) {
+                        droppedPaths.append(path);
+                    }
+                }
+                SDL_free(event.drop.file);
+
+                if (!SDL_PollEvent(&event)) {
+                    break;
+                }
+                if (event.type != SDL_DROPFILE) {
+                    haveBufferedEvent = true;
+                    break;
+                }
+            }
+
+            bool synced = false;
+            {
+                std::lock_guard<std::mutex> lock(m_ClipboardMutex);
+                if (m_ClipboardManager) {
+                    synced = m_ClipboardManager->sendDroppedPaths(droppedPaths);
+                }
+            }
+            if (synced) {
+                m_DropStatusMessage = tr("Synced %1 dropped item(s) to host clipboard — press Ctrl+V on host")
+                        .arg(droppedPaths.size()).toUtf8();
+                dropStatusTimer.restart();
+                updateStatusOverlay();
+            }
+
+            if (!haveBufferedEvent) {
+                presence.runCallbacks();
+                continue;
+            }
+        }
+
         switch (event.type) {
         case SDL_QUIT:
+            m_UserRequestedQuit.store(true, std::memory_order_relaxed);
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "Quit event received");
             goto DispatchDeferredCleanup;
 
         case SDL_USEREVENT:
             switch (event.user.code) {
+            case SDL_CODE_CONNECTION_TERMINATED:
+                if (!handleConnectionTerminated(
+                            static_cast<int>(reinterpret_cast<intptr_t>(event.user.data1)))) {
+                    goto DispatchDeferredCleanup;
+                }
+                if (m_StreamStartWarning.isEmpty()) {
+                    streamWarningTimer.invalidate();
+                }
+                else {
+                    streamWarningTimer.start();
+                }
+                break;
             case SDL_CODE_CONNECTION_STATUS:
                 m_ConnectionPoor = reinterpret_cast<intptr_t>(event.user.data1) == CONN_STATUS_POOR;
                 updateStatusOverlay();
@@ -2525,6 +2761,9 @@ void Session::exec()
     }
 
 DispatchDeferredCleanup:
+    m_QuickHudVisible = false;
+    m_ReconnectCountdownSeconds = 0;
+
     // Switch back to synchronous logging mode
     StreamUtils::exitAsyncLoggingMode();
 

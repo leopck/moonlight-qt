@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <memory>
 #include <QByteArray>
@@ -129,6 +130,10 @@ public:
 
     void flushWindowEvents();
 
+    void toggleQuickHud();
+    bool isQuickHudVisible() const;
+    bool handleQuickHudKey(SDL_Keycode key);
+
     void setShouldExit(bool quitHostApp = false);
 
 signals:
@@ -177,6 +182,7 @@ private:
     void notifyMouseEmulationMode(bool enabled);
     void updateStatusOverlay();
     void stopClipboardManager();
+    bool handleConnectionTerminated(int errorCode);
 
     void updateOptimalWindowDisplayMode();
 
@@ -283,6 +289,15 @@ private:
     int m_FlushingWindowEventsRef;
     QStringList m_LaunchWarnings;
     bool m_ShouldExit;
+
+    bool m_QuickHudVisible = false;
+    bool m_ExtendedClipboardActive = false;
+    bool m_ClipboardPaused = false;
+    QByteArray m_DropStatusMessage;
+    std::atomic<int> m_ReconnectAttempt{0};
+    std::atomic<unsigned int> m_ConnectionTerminationCount{0};
+    std::atomic<bool> m_UserRequestedQuit{false};
+    int m_ReconnectCountdownSeconds = 0;
 
     bool m_AsyncConnectionSuccess;
     int m_PortTestResults;

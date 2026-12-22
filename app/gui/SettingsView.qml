@@ -1336,6 +1336,147 @@ Flickable {
         spacing: 15
 
         GroupBox {
+            id: productivitySettingsGroupBox
+            width: (parent.width - (parent.leftPadding + parent.rightPadding))
+            padding: 12
+            title: "<font color=\"skyblue\">" + qsTr("Productivity") + "</font>"
+            font.pointSize: 12
+
+            Column {
+                anchors.fill: parent
+                spacing: 5
+
+                Row {
+                    width: parent.width
+                    spacing: 5
+
+                    Button {
+                        text: qsTr("Apply Productivity Preset")
+                        onClicked: {
+                            StreamingPreferences.shareClipboard = true
+                            StreamingPreferences.spanAllDisplays = true
+                            if (enableYUV444.enabled) {
+                                StreamingPreferences.enableYUV444 = true
+                            }
+                            StreamingPreferences.autoReconnect = true
+                            StreamingPreferences.hotkeyModifiers = StreamingPreferences.HM_CTRL_ALT
+                            StreamingPreferences.enableSingleKeyHud = true
+                            hotkeyModifierComboBox.selectSavedModifier()
+                            if (StreamingPreferences.autoAdjustBitrate) {
+                                StreamingPreferences.bitrateKbps = StreamingPreferences.getDefaultBitrate(StreamingPreferences.width,
+                                                                                                          StreamingPreferences.height,
+                                                                                                          StreamingPreferences.fps,
+                                                                                                          StreamingPreferences.enableYUV444)
+                                slider.value = StreamingPreferences.bitrateKbps
+                            }
+                            StreamingPreferences.save()
+                        }
+                    }
+
+                    Button {
+                        text: qsTr("Apply Gaming Preset")
+                        onClicked: {
+                            StreamingPreferences.shareClipboard = false
+                            StreamingPreferences.spanAllDisplays = false
+                            StreamingPreferences.enableYUV444 = false
+                            StreamingPreferences.autoReconnect = true
+                            StreamingPreferences.hotkeyModifiers = StreamingPreferences.HM_CTRL_ALT_SHIFT
+                            StreamingPreferences.enableSingleKeyHud = false
+                            hotkeyModifierComboBox.selectSavedModifier()
+                            if (StreamingPreferences.autoAdjustBitrate) {
+                                StreamingPreferences.bitrateKbps = StreamingPreferences.getDefaultBitrate(StreamingPreferences.width,
+                                                                                                          StreamingPreferences.height,
+                                                                                                          StreamingPreferences.fps,
+                                                                                                          StreamingPreferences.enableYUV444)
+                                slider.value = StreamingPreferences.bitrateKbps
+                            }
+                            StreamingPreferences.save()
+                        }
+                    }
+                }
+
+                Label {
+                    width: parent.width
+                    text: qsTr("Hotkey Modifier Chord")
+                    font.pointSize: 12
+                    wrapMode: Text.Wrap
+                }
+
+                AutoResizingComboBox {
+                    id: hotkeyModifierComboBox
+                    textRole: "text"
+                    function selectSavedModifier() {
+                        for (var i = 0; i < hotkeyModifierListModel.count; i++) {
+                            if (hotkeyModifierListModel.get(i).val === StreamingPreferences.hotkeyModifiers) {
+                                currentIndex = i
+                                break
+                            }
+                        }
+                    }
+                    model: ListModel {
+                        id: hotkeyModifierListModel
+                        ListElement {
+                            text: "Ctrl+Alt+Shift"
+                            val: StreamingPreferences.HM_CTRL_ALT_SHIFT
+                        }
+                        ListElement {
+                            text: "Ctrl+Alt"
+                            val: StreamingPreferences.HM_CTRL_ALT
+                        }
+                        ListElement {
+                            text: "Alt+Shift"
+                            val: StreamingPreferences.HM_ALT_SHIFT
+                        }
+                        ListElement {
+                            text: "Ctrl+Shift"
+                            val: StreamingPreferences.HM_CTRL_SHIFT
+                        }
+                    }
+                    Component.onCompleted: {
+                        selectSavedModifier()
+                    }
+                    onActivated: {
+                        StreamingPreferences.hotkeyModifiers = hotkeyModifierListModel.get(currentIndex).val
+                    }
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 5000
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Adds H for the Quick-Action HUD to the existing streaming shortcuts. The exact chord is required.")
+                }
+
+                CheckBox {
+                    id: enableSingleKeyHudCheck
+                    width: parent.width
+                    text: qsTr("F9 Single-Key Quick HUD")
+                    font.pointSize: 12
+                    checked: StreamingPreferences.enableSingleKeyHud
+                    onCheckedChanged: {
+                        StreamingPreferences.enableSingleKeyHud = checked
+                    }
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 5000
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Press F9 without modifiers to open or close the SecondDesk Quick-Action HUD.")
+                }
+
+                CheckBox {
+                    id: autoReconnectCheck
+                    width: parent.width
+                    text: qsTr("Auto-Reconnect")
+                    font.pointSize: 12
+                    checked: StreamingPreferences.autoReconnect
+                    onCheckedChanged: {
+                        StreamingPreferences.autoReconnect = checked
+                    }
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 5000
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Retries a lost connection up to four times with 1, 2, 4, and 8 second delays. Press Esc to cancel.")
+                }
+            }
+        }
+
+        GroupBox {
             id: inputSettingsGroupBox
             width: (parent.width - (parent.leftPadding + parent.rightPadding))
             padding: 12

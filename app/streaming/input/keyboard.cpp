@@ -170,6 +170,12 @@ void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
         SDL_PushEvent(&quitExitEvent);
         break;
 
+    case KeyComboToggleQuickHud:
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Detected quick HUD toggle combo");
+        Session::get()->toggleQuickHud();
+        break;
+
     case KeyComboToggleKeyboardGrab:
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Detected keyboard grab toggle combo");
@@ -190,6 +196,25 @@ void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
     }
 }
 
+bool SdlInputHandler::matchesHotkeyModifiers(SDL_Keymod modifiers) const
+{
+    const SDL_Keymod relevantModifiers = static_cast<SDL_Keymod>(
+        modifiers & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT | KMOD_GUI));
+
+    switch (m_HotkeyModifiers) {
+    case StreamingPreferences::HM_CTRL_ALT_SHIFT:
+        return relevantModifiers == (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT);
+    case StreamingPreferences::HM_CTRL_ALT:
+        return relevantModifiers == (KMOD_CTRL | KMOD_ALT);
+    case StreamingPreferences::HM_ALT_SHIFT:
+        return relevantModifiers == (KMOD_ALT | KMOD_SHIFT);
+    case StreamingPreferences::HM_CTRL_SHIFT:
+        return relevantModifiers == (KMOD_CTRL | KMOD_SHIFT);
+    }
+
+    return false;
+}
+
 void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
 {
     short keyCode;
@@ -203,11 +228,27 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
         return;
     }
 
-    // Check for our special key combos
-    if ((event->state == SDL_PRESSED) &&
-            (event->keysym.mod & KMOD_CTRL) &&
-            (event->keysym.mod & KMOD_ALT) &&
-            (event->keysym.mod & KMOD_SHIFT)) {
+    if (event->state == SDL_RELEASED && m_UnforwardedKeys.remove(event->keysym.sym)) {
+        return;
+    }
+
+    if (event->state == SDL_PRESSED && Session::get()->isQuickHudVisible() &&
+            Session::get()->handleQuickHudKey(event->keysym.sym)) {
+        m_UnforwardedKeys.insert(event->keysym.sym);
+        return;
+    }
+
+    if (m_EnableSingleKeyHud && event->keysym.sym == SDLK_F9 &&
+            !(event->keysym.mod & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT | KMOD_GUI))) {
+        if (event->state == SDL_PRESSED) {
+            Session::get()->toggleQuickHud();
+            m_UnforwardedKeys.insert(event->keysym.sym);
+        }
+        return;
+    }
+
+    // Match the exact configured chord so extra modifiers never trigger a hotkey.
+    if (event->state == SDL_PRESSED && matchesHotkeyModifiers(event->keysym.mod)) {
         // First we test the SDLK combos for matches,
         // that way we ensure that latin keyboard users
         // can match to the key they see on their keyboards.
@@ -221,6 +262,7 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
 
         for (int i = 0; i < KeyComboMax; i++) {
             if (m_SpecialKeyCombos[i].enabled && event->keysym.sym == m_SpecialKeyCombos[i].keyCode) {
+                m_UnforwardedKeys.insert(event->keysym.sym);
                 performSpecialKeyCombo(m_SpecialKeyCombos[i].keyCombo);
                 return;
             }
@@ -228,6 +270,7 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
 
         for (int i = 0; i < KeyComboMax; i++) {
             if (m_SpecialKeyCombos[i].enabled && event->keysym.scancode == m_SpecialKeyCombos[i].scanCode) {
+                m_UnforwardedKeys.insert(event->keysym.sym);
                 performSpecialKeyCombo(m_SpecialKeyCombos[i].keyCombo);
                 return;
             }

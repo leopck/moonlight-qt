@@ -118,6 +118,15 @@ public:
     };
     Q_ENUM(CaptureSysKeysMode);
 
+    enum HotkeyModifiers
+    {
+        HM_CTRL_ALT_SHIFT,
+        HM_CTRL_ALT,
+        HM_ALT_SHIFT,
+        HM_CTRL_SHIFT
+    };
+    Q_ENUM(HotkeyModifiers)
+
     Q_PROPERTY(int width MEMBER width NOTIFY displayModeChanged)
     Q_PROPERTY(int height MEMBER height NOTIFY displayModeChanged)
     Q_PROPERTY(int fps MEMBER fps NOTIFY displayModeChanged)
@@ -134,6 +143,9 @@ public:
     Q_PROPERTY(bool absoluteTouchMode MEMBER absoluteTouchMode NOTIFY absoluteTouchModeChanged)
     Q_PROPERTY(bool spanAllDisplays MEMBER spanAllDisplays NOTIFY productivityChanged)
     Q_PROPERTY(bool shareClipboard MEMBER shareClipboard NOTIFY productivityChanged)
+    Q_PROPERTY(HotkeyModifiers hotkeyModifiers MEMBER hotkeyModifiers NOTIFY hotkeyModifiersChanged)
+    Q_PROPERTY(bool enableSingleKeyHud MEMBER enableSingleKeyHud NOTIFY enableSingleKeyHudChanged)
+    Q_PROPERTY(bool autoReconnect MEMBER autoReconnect NOTIFY autoReconnectChanged)
     Q_PROPERTY(bool framePacing MEMBER framePacing NOTIFY framePacingChanged)
     Q_PROPERTY(bool connectionWarnings MEMBER connectionWarnings NOTIFY connectionWarningsChanged)
     Q_PROPERTY(bool configurationWarnings MEMBER configurationWarnings NOTIFY configurationWarningsChanged)
@@ -178,6 +190,9 @@ public:
     bool absoluteTouchMode;
     bool spanAllDisplays;
     bool shareClipboard;
+    HotkeyModifiers hotkeyModifiers;
+    bool enableSingleKeyHud;
+    bool autoReconnect;
     bool framePacing;
     bool connectionWarnings;
     bool configurationWarnings;
@@ -217,6 +232,9 @@ signals:
     void enableMdnsChanged();
     void quitAppAfterChanged();
     void productivityChanged();
+    void hotkeyModifiersChanged();
+    void enableSingleKeyHudChanged();
+    void autoReconnectChanged();
     void absoluteMouseModeChanged();
     void absoluteTouchModeChanged();
     void audioConfigChanged();

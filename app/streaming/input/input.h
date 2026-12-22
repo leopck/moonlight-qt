@@ -86,6 +86,8 @@ struct DualSenseOutputReport{
 
 class SdlInputHandler
 {
+    friend class Session;
+
 public:
     explicit SdlInputHandler(StreamingPreferences& prefs, int streamWidth, int streamHeight);
 
@@ -173,6 +175,7 @@ private:
         KeyComboTogglePointerRegionLock,
         KeyComboQuitAndExit,
         KeyComboToggleKeyboardGrab,
+        KeyComboToggleQuickHud,
         KeyComboMax
     };
 
@@ -192,6 +195,8 @@ private:
     void handleRelativeFingerEvent(SDL_TouchFingerEvent* event);
 
     void performSpecialKeyCombo(KeyCombo combo);
+
+    bool matchesHotkeyModifiers(SDL_Keymod modifiers) const;
 
     static
     Uint32 longPressTimerCallback(Uint32 interval, void* param);
@@ -224,12 +229,15 @@ private:
     int m_GamepadMask;
     GamepadState m_GamepadState[MAX_GAMEPADS];
     QSet<uint32_t> m_KeysDown;
+    QSet<SDL_Keycode> m_UnforwardedKeys;
     bool m_FakeMouseCaptureActive;
     bool m_KeyboardCaptureActive;
     QString m_OldIgnoreDevices;
     QString m_OldIgnoreDevicesExcept;
     QStringList m_IgnoreDeviceGuids;
     StreamingPreferences::CaptureSysKeysMode m_CaptureSystemKeysMode;
+    StreamingPreferences::HotkeyModifiers m_HotkeyModifiers;
+    bool m_EnableSingleKeyHud;
     int m_MouseCursorCapturedVisibilityState;
 
     struct {
