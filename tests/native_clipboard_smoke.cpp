@@ -891,7 +891,14 @@ int main() {
       return 64;
     }
     const bool accepted = receiver.applyRemote(kSnapshotFormatId, wire.size(), fd);
+#ifdef _MSC_VER
+    const auto prevInvalidParamHandler = _set_thread_local_invalid_parameter_handler(
+        [](const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, uintptr_t) {});
+#endif
     const __int64 closedProbe = _lseeki64(fd, 0, SEEK_CUR);
+#ifdef _MSC_VER
+    _set_thread_local_invalid_parameter_handler(prevInvalidParamHandler);
+#endif
     if (accepted || closedProbe != -1) {
       std::cerr << "FAIL [11]: read-only fd was accepted or left open\n";
       return 65;
