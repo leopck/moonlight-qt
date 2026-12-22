@@ -248,7 +248,7 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
     }
 
     // Match the exact configured chord so extra modifiers never trigger a hotkey.
-    if (event->state == SDL_PRESSED && matchesHotkeyModifiers(event->keysym.mod)) {
+    if (event->state == SDL_PRESSED && matchesHotkeyModifiers(static_cast<SDL_Keymod>(event->keysym.mod))) {
         // First we test the SDLK combos for matches,
         // that way we ensure that latin keyboard users
         // can match to the key they see on their keyboards.
