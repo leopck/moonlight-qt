@@ -1381,7 +1381,9 @@ Flickable {
                     ToolTip.visible: hovered
                     ToolTip.text: qsTr("Requires a paired Sunshine host with productivity support.") + "\n\n" +
                                   qsTr("After connecting, press Ctrl+C again to start syncing in either direction. Paste with Ctrl+V.") + "\n\n" +
-                                  qsTr("Text, rich text and image snapshots up to 4 MiB transfer instantly in memory. Snapshots can be up to 64 MiB. File Explorer archives of files and folders can be up to 1 GiB.")
+                                  qsTr("Clipboard snapshots support Unicode text, HTML/RTF, Excel XML Spreadsheet and DIB/PNG/JPEG/SVG images.") + " " +
+                                  qsTr("Snapshots can be up to 64 MiB. Those up to 4 MiB transfer instantly in memory.") + "\n\n" +
+                                  qsTr("File Explorer archives of files and folders can be up to 1 GiB.")
                 }
 
                 Row {

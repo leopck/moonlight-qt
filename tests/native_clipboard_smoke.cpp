@@ -692,7 +692,105 @@ int main() {
     }
   }
 
-  std::cout << "PASS: Moonlight MSVC native Win32 clipboard smoke tests (7/7)\n";
+  // 8. RC5 kinds: image/svg+xml (8) and XML Spreadsheet (9) round-trip with
+  //    CF_UNICODETEXT through the in-memory fast path, with no echo.
+  {
+    using productivity::clipboard::kSnapshotFormatId;
+    const UINT svgFmt = RegisterClipboardFormatW(L"image/svg+xml");
+    const UINT sheetFmt = RegisterClipboardFormatW(L"XML Spreadsheet");
+    const Bytes text = wideBytes(L"Cell A1\tCell B1 \u03bb");
+    const std::string svgSource =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\">"
+        "<rect width=\"8\" height=\"8\" fill=\"#76b900\"/></svg>";
+    const std::string sheetSource =
+        "<?xml version=\"1.0\"?>\r\n"
+        "<Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" "
+        "xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\">"
+        "<Worksheet ss:Name=\"Sheet1\"><Table><Row>"
+        "<Cell><Data ss:Type=\"String\">Cell A1</Data></Cell>"
+        "<Cell ss:Formula=\"=1+1\"><Data ss:Type=\"Number\">2</Data></Cell>"
+        "</Row></Table></Worksheet></Workbook>";
+    const Bytes svg(svgSource.begin(), svgSource.end());
+    const Bytes sheet(sheetSource.begin(), sheetSource.end());
+    // Capture walks the format table in kind order: text, SVG, XML Spreadsheet.
+    const Bytes wire = snapshotWire({{1, text}, {8, svg}, {9, sheet}});
+    MissingTempDirectory noTemp;
+    if (svgFmt == 0 || sheetFmt == 0 ||
+        wire.size() > productivity::clipboard::kInMemoryStagingMaxBytes || !noTemp.active()) {
+      std::cerr << "FAIL [8]: fixture or TMP redirection\n";
+      return 44;
+    }
+
+    Manager source;
+    Outbox outbound;
+    BufferOutbox outboundBuffers;
+    if (!source.start(
+            [&](std::uint32_t f, std::uint64_t t, int fd) { outbound.capture(f, t, fd); },
+            {}, logStartFailure,
+            [&](std::uint32_t f, Bytes &&b) { return outboundBuffers.capture(f, std::move(b)); })) {
+      std::cerr << "FAIL [8]: source.start()\n";
+      return 45;
+    }
+    if (!writeClipboardFormats({{CF_UNICODETEXT, text}, {svgFmt, svg}, {sheetFmt, sheet}})) {
+      std::cerr << "FAIL [8]: writeClipboardFormats()\n";
+      return 46;
+    }
+    if (!outboundBuffers.waitForCapture(std::chrono::seconds(5)) ||
+        outboundBuffers.format != kSnapshotFormatId || *outboundBuffers.captured != wire) {
+      std::cerr << "FAIL [8]: in-memory capture missing or wire bytes differ\n";
+      return 47;
+    }
+    source.stop();
+    const auto sent = source.telemetry();
+    if (outbound.waitForCapture(std::chrono::milliseconds(1)) || sent.captureCount != 1 ||
+        sent.inMemoryCaptures < 1 || sent.diskCaptures != 0 || sent.bytesSent != wire.size()) {
+      std::cerr << "FAIL [8]: capture used the fd path or telemetry is wrong\n";
+      return 48;
+    }
+
+    writeClipboardFormats({});
+    Manager receiver;
+    Outbox echo;
+    BufferOutbox echoBuffers;
+    if (!receiver.start(
+            [&](std::uint32_t f, std::uint64_t t, int fd) { echo.capture(f, t, fd); },
+            {}, logStartFailure,
+            [&](std::uint32_t f, Bytes &&b) { return echoBuffers.capture(f, std::move(b)); })) {
+      std::cerr << "FAIL [8]: receiver.start()\n";
+      return 49;
+    }
+    if (!receiver.applyRemoteBuffer(kSnapshotFormatId, wire)) {
+      std::cerr << "FAIL [8]: applyRemoteBuffer()\n";
+      return 50;
+    }
+    bool matched = false;
+    for (int i = 0; i < 100; ++i) {
+      if (readClipboardFormat(sheetFmt) == sheet && readClipboardFormat(svgFmt) == svg &&
+          readClipboardFormat(CF_UNICODETEXT) == text) {
+        matched = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (!matched) {
+      std::cerr << "FAIL [8]: SVG/XML Spreadsheet snapshot did not land on Windows clipboard\n";
+      return 51;
+    }
+    if (echo.waitForCapture(std::chrono::milliseconds(150)) ||
+        echoBuffers.waitForCapture(std::chrono::milliseconds(1))) {
+      std::cerr << "FAIL [8]: SVG/XML Spreadsheet apply triggered outbound echo\n";
+      return 52;
+    }
+    receiver.stop();
+    const auto received = receiver.telemetry();
+    if (received.applyCount != 1 || received.inMemoryApplies < 1 || received.diskApplies != 0 ||
+        received.bytesReceived != wire.size() || received.captureCount != 0) {
+      std::cerr << "FAIL [8]: apply telemetry is wrong\n";
+      return 53;
+    }
+  }
+
+  std::cout << "PASS: Moonlight MSVC native Win32 clipboard smoke tests (8/8)\n";
   return 0;
 }
 #else
