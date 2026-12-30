@@ -604,7 +604,7 @@ BulkConnection::Callbacks clientCallbacks(ReceivedClipboard& received)
 BulkConnection::Config basicConfig(const HostServer& server)
 {
     BulkConnection::Config config;
-    config.hostName = "localhost";
+    config.hostName = "127.0.0.1";
     config.httpsPort = server.port();
     config.serverCertificate = QSslCertificate(serverCertificate->der, QSsl::Der);
     config.token = QByteArray(64, 'a');
@@ -619,7 +619,7 @@ public:
     {
         if (position == output.size()) {
             size = 0;
-            return Result::WouldBlock;
+            return ended ? Result::End : Result::WouldBlock;
         }
         size = (std::min)(capacity, output.size() - position);
         std::copy_n(output.data() + position, size, out);
@@ -647,6 +647,7 @@ public:
     };
     std::shared_ptr<Flags> flags = std::make_shared<Flags>();
     std::size_t position = 0;
+    bool ended = false;
 };
 
 class EchoServer
@@ -746,8 +747,6 @@ public:
         fileReplace(saved_, 1);
         fileClose(saved_);
         saved_ = -1;
-        fileClose(pipe_[1]);
-        pipe_[1] = -1;
         std::string output;
         std::array<char, 1024> buffer{};
         while (true) {
@@ -867,6 +866,64 @@ void testIdleDrive()
     client.start(config, clientCallbacks(received));
     CHECK(waitUntil([&] { return server.closing(); }, 8000));
     client.stop();
+}
+
+// The end of a print job must reach a helper that reads slowly.
+void testSlowHelperReceivesEverything()
+{
+    const auto payload = bytes(6 * 1024 * 1024 + 11, 9);
+    SocketHandle listener = socketCreateTcp();
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+    CHECK(listen(listener, 1) == 0);
+    SocketLength length = sizeof(address);
+    CHECK(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+    std::vector<std::uint8_t> collected;
+    std::atomic<bool> ended{false};
+    std::thread helper([&] {
+        const SocketHandle socket = accept(listener, nullptr, nullptr);
+        if (validSocket(socket)) {
+            socketReceiveTimeout(socket, 5000);
+            QThread::msleep(200);
+            std::array<std::uint8_t, 65536> buffer{};
+            for (;;) {
+                const std::ptrdiff_t amount = socketReceive(socket, buffer.data(), buffer.size());
+                if (amount <= 0) {
+                    ended = amount == 0;
+                    break;
+                }
+                collected.insert(collected.end(), buffer.data(), buffer.data() + amount);
+                QThread::msleep(1);
+            }
+            socketClose(socket);
+        }
+    });
+    HostServer server([&](HostSession& session) {
+        auto io = std::make_unique<HostServiceIo>();
+        io->output = payload;
+        io->ended = true;
+        const auto flags = io->flags;
+        const std::uint32_t id = session.link().openService("drive/1", {}, false, std::move(io));
+        CHECK(id != 0);
+        while (!flags->closed && session.spin()) {
+            session.link().serviceReadable(id);
+        }
+    }, true, 1, 0, {"drive"});
+    auto config = basicConfig(server);
+    config.services.drive = ntohs(address.sin_port);
+    ReceivedClipboard received;
+    BulkConnection client;
+    client.start(config, clientCallbacks(received));
+    CHECK(waitUntil([&] { return server.closing(); }, 20000));
+    client.stop();
+    socketShutdown(listener);
+    socketClose(listener);
+    helper.join();
+    CHECK(ended);
+    CHECK(collected.size() == payload.size());
+    CHECK(collected == payload);
 }
 
 void testHelperFailure()
@@ -1033,8 +1090,11 @@ void testClipboardOverHostname()
     });
     ReceivedClipboard received;
     BulkConnection client;
-    client.start(basicConfig(server), clientCallbacks(received));
-    CHECK(waitUntil([&] { return client.isUp(); }, 1500));
+    auto config = basicConfig(server);
+    config.hostName = "localhost";
+    client.start(config, clientCallbacks(received));
+    // Windows tries ::1 first and needs about two seconds to be refused.
+    CHECK(waitUntil([&] { return client.isUp(); }, 10000));
     client.sendClipboardBuffer(1, 1, std::vector<std::uint8_t>(clientBytes));
     CHECK(waitUntil([&] { return received.count.load() == 1 && server.closing(); }, 5000));
     {
@@ -1104,13 +1164,14 @@ int main(int argc, char** argv)
     testRefusedToken();
     testServiceOffers();
     testIdleDrive();
+    testSlowHelperReceivesEverything();
     testHelperFailure();
     testMicBusyPort();
     testSendStopRaces();
     delete clientTlsConfiguration;
     delete IdentityManager::get();
     if (failures.load() == 0) {
-        std::printf("PASS: 9 bulkconnection cases\n");
+        std::printf("PASS: 10 bulkconnection cases\n");
     }
     return failures.load() == 0 ? 0 : 1;
 }

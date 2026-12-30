@@ -384,24 +384,64 @@ private:
             if (m_Socket == nullptr || !m_Socket->isValid()) {
                 return;
             }
-            const qintptr descriptor = m_Socket->socketDescriptor();
-#ifdef Q_OS_WIN
-            ::shutdown(static_cast<SOCKET>(descriptor), SD_SEND);
-#else
-            ::shutdown(static_cast<int>(descriptor), SHUT_WR);
-#endif
+            m_WriteClosed = true;
+            if (m_Socket->bytesToWrite() == 0) {
+                shutdownWrite(m_Socket);
+                return;
+            }
+            // Qt still holds the end of the data. Shutting down now would lose it.
+            // The socket is its own receiver, so this survives the worker's disconnect().
+            QTcpSocket* socket = m_Socket;
+            QObject::connect(socket, &QTcpSocket::bytesWritten, socket, [socket](qint64) {
+                if (socket->bytesToWrite() == 0 && socket->isValid()) {
+                    shutdownWrite(socket);
+                }
+            });
         }
 
         void close() override
         {
-            if (m_Socket != nullptr) {
+            if (m_Socket == nullptr) {
+                return;
+            }
+            if (m_WriteClosed && m_Socket->bytesToWrite() != 0) {
+                // Complete data: let Qt deliver the rest before it closes.
+                m_Socket->disconnectFromHost();
+            }
+            else {
                 m_Socket->abort();
             }
         }
 
     private:
+        static void shutdownWrite(QTcpSocket* socket)
+        {
+#ifdef Q_OS_WIN
+            ::shutdown(static_cast<SOCKET>(socket->socketDescriptor()), SD_SEND);
+#else
+            ::shutdown(static_cast<int>(socket->socketDescriptor()), SHUT_WR);
+#endif
+        }
+
         QPointer<QTcpSocket> m_Socket;
+        bool m_WriteClosed = false;
     };
+
+    // Deletes a finished socket after it has delivered everything it accepted.
+    static void releaseSocket(QTcpSocket* socket)
+    {
+        if (socket->state() != QAbstractSocket::ClosingState) {
+            socket->abort();
+            socket->deleteLater();
+            return;
+        }
+        QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        // A helper that stops reading must not keep the socket forever.
+        QTimer::singleShot(10000, socket, [socket] {
+            socket->abort();
+            socket->deleteLater();
+        });
+    }
 
     void connectSocket()
     {
@@ -422,6 +462,8 @@ private:
             if (socket != m_Socket) {
                 return;
             }
+            // Microphone packets are small and must not wait to be combined.
+            socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
             QString host = m_Config.hostName;
             const QHostAddress literal(host);
             if (literal.protocol() == QAbstractSocket::IPv6Protocol) {
@@ -735,6 +777,10 @@ private:
     void registerServiceSocket(std::uint32_t id, QTcpSocket* socket)
     {
         m_ServiceSockets.emplace(id, socket);
+        // Without a limit Qt would read a whole shared file into memory while
+        // the network sends it.
+        socket->setReadBufferSize(static_cast<qint64>(productivity::bulk::maximum_service_buffer));
+        socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
         connect(socket, &QTcpSocket::readyRead, this, [this, id] {
             if (m_Link) {
                 m_Link->serviceReadable(id);
@@ -789,8 +835,7 @@ private:
             m_Link->removeService(id);
             if (socket != nullptr) {
                 socket->disconnect(this);
-                socket->abort();
-                socket->deleteLater();
+                releaseSocket(socket);
             }
         }
     }
