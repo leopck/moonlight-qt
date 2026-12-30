@@ -364,7 +364,9 @@ struct HostState
 class HostSession
 {
 public:
-    HostSession(SocketHandle listener, SSL_CTX* context, std::string token) : token_(std::move(token))
+    HostSession(SocketHandle listener, SSL_CTX* context, std::string token,
+                std::vector<std::string_view> services = {}) :
+        token_(std::move(token)), offered_services_(std::move(services))
     {
         fd_ = accept(listener, nullptr, nullptr);
         if (!validSocket(fd_)) {
@@ -404,7 +406,7 @@ public:
         requestHost_ = std::string(parser.header("Host"));
         validUpgrade_ = parser.validUpgrade() && parser.token() == token_;
         const int status = validUpgrade_ ? 101 : 403;
-        const std::string response = productivity::bulk::buildUpgradeResponse(status);
+        const std::string response = productivity::bulk::buildUpgradeResponse(status, offered_services_);
         if (!writeTls(ssl_, response.data(), response.size()) || !validUpgrade_) {
             return;
         }
@@ -480,6 +482,7 @@ private:
     SocketHandle fd_ = invalidSocket;
     SSL* ssl_ = nullptr;
     std::string token_;
+    std::vector<std::string_view> offered_services_;
     std::string requestHost_;
     std::vector<std::uint8_t> initial_;
     bool validUpgrade_ = false;
@@ -491,7 +494,8 @@ class HostServer
 {
 public:
     HostServer(const std::function<void(HostSession&)>& handler = {},
-               bool acceptToken = true, int connections = 1, quint16 requestedPort = 0) :
+               bool acceptToken = true, int connections = 1, quint16 requestedPort = 0,
+               std::vector<std::string_view> services = {}) :
         context_(makeContext(*serverCertificate, clientCertificate->cert, true))
     {
         listener_ = socketCreateTcp();
@@ -505,9 +509,9 @@ public:
         SocketLength size = sizeof(address);
         CHECK(getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &size) == 0);
         port_ = ntohs(address.sin_port);
-        thread_ = std::thread([this, handler, acceptToken, connections] {
+        thread_ = std::thread([this, handler, acceptToken, connections, services] {
             for (int i = 0; i < connections; ++i) {
-                HostSession session(listener_, context_, std::string(64, 'a'));
+                HostSession session(listener_, context_, std::string(64, 'a'), services);
                 ++attempts_;
                 requestHost_ = session.requestHost();
                 if (acceptToken && handler) {
@@ -855,7 +859,7 @@ void testIdleDrive()
         while (state->input != payload && session.spin()) {
         }
         CHECK(state->input == payload);
-    });
+    }, true, 1, 0, {"drive"});
     auto config = basicConfig(server);
     config.services.drive = echo.port();
     ReceivedClipboard received;
@@ -876,7 +880,7 @@ void testHelperFailure()
         }
         CHECK(id != 0);
         CHECK(flags->closed);
-    });
+    }, true, 1, 0, {"drive"});
     auto config = basicConfig(server);
     config.services.drive = unused;
     ReceivedClipboard received;
@@ -892,7 +896,7 @@ void testMicBusyPort()
     HostServer server([](HostSession& session) {
         while (session.spin()) {
         }
-    });
+    }, true, 1, 0, {"mic"});
     auto config = basicConfig(server);
     config.services.mic = occupied.port();
     ReceivedClipboard received;
@@ -1026,6 +1030,7 @@ int main(int argc, char** argv)
     testAutomaticReconnect();
     testSilentPeerWatchdog();
     testRefusedToken();
+    testServiceOffers();
     testIdleDrive();
     testHelperFailure();
     testMicBusyPort();
@@ -1033,7 +1038,7 @@ int main(int argc, char** argv)
     delete clientTlsConfiguration;
     delete IdentityManager::get();
     if (failures.load() == 0) {
-        std::printf("PASS: 8 bulkconnection cases\n");
+        std::printf("PASS: 9 bulkconnection cases\n");
     }
     return failures.load() == 0 ? 0 : 1;
 }

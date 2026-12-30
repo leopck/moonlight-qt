@@ -593,6 +593,28 @@ void testHttp() {
                        joined.size(), used) == HttpParseResult::Complete);
   CHECK(used == response.size());
   CHECK(joined.substr(used) == std::string("mux\0bytes", 9));
+  CHECK(parser.offeredServices().empty());
+  const std::vector<std::string> expected_mic_drive{"mic", "drive"};
+  const std::vector<std::string> expected_print_drive_mic{"print", "drive", "mic"};
+  const std::string advertised = productivity::bulk::buildUpgradeResponse(
+    101, {"mic", "drive", "mic", "future"});
+  HttpResponseParser advertised_parser;
+  CHECK(advertised_parser.receive(
+    reinterpret_cast<const std::uint8_t *>(advertised.data()), advertised.size(), used) ==
+    HttpParseResult::Complete);
+  CHECK(advertised_parser.offeredServices() == expected_mic_drive);
+  CHECK(advertised.find("future") == std::string::npos);
+
+  const std::string custom =
+    "HTTP/1.1 101 Switching Protocols\r\n"
+    "Connection: Upgrade\r\nUpgrade: productivity-bulk/1\r\n"
+    "X-Productivity-Services: print, drive, unknown, mic, print\r\n\r\n";
+  HttpResponseParser custom_parser;
+  CHECK(custom_parser.receive(
+    reinterpret_cast<const std::uint8_t *>(custom.data()), custom.size(), used) ==
+    HttpParseResult::Complete);
+  CHECK(custom_parser.offeredServices() == expected_print_drive_mic);
+  CHECK(productivity::bulk::parseServicesHeader("not-a-service").empty());
 }
 
 #ifdef PRODUCTIVITY_BULK_LINK_TLS_TEST

@@ -659,15 +659,26 @@ private:
         cleanupServices();
     }
 
+    bool serviceOffered(const std::string& name) const {
+        const auto offered = m_Response.offeredServices();
+        return std::find(offered.begin(), offered.end(), name) != offered.end();
+    }
+
     void startServices()
     {
         if (m_Config.services.drive != 0) {
-            reportService("drive", true);
+            const bool offered = serviceOffered("drive");
+            reportService("drive", offered, offered ? nullptr : "host-disabled");
         }
         if (m_Config.services.print != 0) {
-            reportService("print", true);
+            const bool offered = serviceOffered("print");
+            reportService("print", offered, offered ? nullptr : "host-disabled");
         }
         if (m_Config.services.mic != 0) {
+            if (!serviceOffered("mic")) {
+                reportService("mic", false, "host-disabled");
+                return;
+            }
             m_MicServer = new QTcpServer(this);
             connect(m_MicServer, &QTcpServer::newConnection, this, [this] {
                 while (m_MicServer && m_Link && m_MicServer->hasPendingConnections()) {

@@ -918,10 +918,57 @@ std::string buildUpgradeRequest(std::string_view host, std::string_view token) {
   return request;
 }
 
-std::string buildUpgradeResponse(int status) {
+namespace {
+bool knownService(std::string_view name) {
+  return name == "drive" || name == "print" || name == "mic";
+}
+}
+
+std::vector<std::string> HttpResponseParser::offeredServices() const {
+  return parseServicesHeader(header("X-Productivity-Services"));
+}
+
+std::vector<std::string> parseServicesHeader(std::string_view value) {
+  std::vector<std::string> result;
+  while (!value.empty()) {
+    const std::size_t comma = value.find(',');
+    const std::string_view name = trim(value.substr(0, comma));
+    if (knownService(name) &&
+        std::find(result.begin(), result.end(), std::string(name)) == result.end()) {
+      result.emplace_back(name);
+    }
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    value.remove_prefix(comma + 1);
+  }
+  return result;
+}
+std::string buildUpgradeResponse(
+  int status, std::vector<std::string_view> offered_services) {
   if (status == 101) {
-    return "HTTP/1.1 101 Switching Protocols\r\n"
-           "Connection: Upgrade\r\nUpgrade: productivity-bulk/1\r\n\r\n";
+    std::vector<std::string_view> accepted;
+    for (std::string_view name : offered_services) {
+      if (knownService(name) &&
+          std::find(accepted.begin(), accepted.end(), name) == accepted.end()) {
+        accepted.push_back(name);
+      }
+    }
+    std::string response =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Connection: Upgrade\r\nUpgrade: productivity-bulk/1\r\n";
+    if (!accepted.empty()) {
+      response += "X-Productivity-Services: ";
+      for (std::size_t i = 0; i < accepted.size(); ++i) {
+        if (i != 0) {
+          response += ", ";
+        }
+        response += accepted[i];
+      }
+      response += "\r\n";
+    }
+    response += "\r\n";
+    return response;
   }
   if (status == 403 || status == 404) {
     const char *line = status == 403 ?
