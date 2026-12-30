@@ -920,20 +920,23 @@ int main() {
     Manager first;
     Manager second;
     std::atomic<int> sent{0};
-    const auto connect = [&sent](Manager &from, Manager &to) {
+    const auto connect = [&sent](Manager &from, Manager &to, int delayMs) {
       return from.start(
           [&](std::uint32_t f, std::uint64_t t, int fd) {
             ++sent;
             to.applyRemote(f, t, fd);
           },
           {}, logStartFailure,
-          [&](std::uint32_t f, Bytes &&bytes) {
+          [&, delayMs](std::uint32_t f, Bytes &&bytes) {
+            // Without a delay each side still handles its own copy and rejects the
+            // other one as outdated. Then nothing is passed on and nothing is tested.
+            std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
             ++sent;
             return to.applyRemoteBuffer(f, std::move(bytes));
           },
           {});
     };
-    if (!connect(first, second) || !connect(second, first)) {
+    if (!connect(first, second, 200) || !connect(second, first, 0)) {
       std::cerr << "FAIL [12]: start()\n";
       return 71;
     }
@@ -954,6 +957,10 @@ int main() {
     }
     first.stop();
     second.stop();
+    if (second.telemetry().applyCount == 0) {
+      std::cerr << "FAIL [12]: nothing was passed on\n";
+      return 75;
+    }
     if (readClipboardFormat(CF_UNICODETEXT) != text) {
       std::cerr << "FAIL [12]: the text changed\n";
       return 74;
