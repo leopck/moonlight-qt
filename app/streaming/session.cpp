@@ -3138,8 +3138,8 @@ void Session::exec()
             if (m_ExtraMovableWindow) {
                 SDL_Rect usable;
                 if (SDL_GetDisplayUsableBounds(sdlDisplay, &usable) == 0) {
-                    x = usable.x + std::max(0, (usable.w - width) / 2);
-                    y = usable.y + std::max(0, (usable.h - height) / 2);
+                    x = usable.x + (std::max)(0, (usable.w - width) / 2);
+                    y = usable.y + (std::max)(0, (usable.h - height) / 2);
                 }
             }
         }

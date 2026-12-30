@@ -141,11 +141,11 @@ inline Rect hostDesktopBounds(const std::vector<HostDisplay>& hosts)
             result = host.bounds;
             have = true;
         } else {
-            const int left = std::min(result.x, host.bounds.x);
-            const int top = std::min(result.y, host.bounds.y);
-            const int right = std::max(result.x + result.width,
+            const int left = (std::min)(result.x, host.bounds.x);
+            const int top = (std::min)(result.y, host.bounds.y);
+            const int right = (std::max)(result.x + result.width,
                                        host.bounds.x + host.bounds.width);
-            const int bottom = std::max(result.y + result.height,
+            const int bottom = (std::max)(result.y + result.height,
                                         host.bounds.y + host.bounds.height);
             result.x = left;
             result.y = top;
@@ -364,15 +364,15 @@ inline bool parseInt(std::string_view text, int& out)
             return false;
         }
         value = value * 10 + (c - '0');
-        if (value > static_cast<long long>(std::numeric_limits<int>::max()) + 1) {
+        if (value > static_cast<long long>((std::numeric_limits<int>::max)()) + 1) {
             return false;
         }
     }
     if (negative) {
         value = -value;
     }
-    if (value < std::numeric_limits<int>::min() ||
-        value > std::numeric_limits<int>::max()) {
+    if (value < (std::numeric_limits<int>::min)() ||
+        value > (std::numeric_limits<int>::max)()) {
         return false;
     }
     out = static_cast<int>(value);
@@ -614,8 +614,8 @@ inline CursorPosition localCursorToHostCursor(
 
     auto clampedPoint = [](const Rect& r, int px, int py) {
         return std::pair<int, int>(
-            std::max(r.x, std::min(px, r.x + r.width - 1)),
-            std::max(r.y, std::min(py, r.y + r.height - 1)));
+            (std::max)(r.x, (std::min)(px, r.x + r.width - 1)),
+            (std::max)(r.y, (std::min)(py, r.y + r.height - 1)));
     };
 
     if (chosen == nullptr) {
@@ -647,11 +647,11 @@ inline CursorPosition localCursorToHostCursor(
         (static_cast<int64_t>(clamped.second - lr.y) * hr.height) / lr.height;
     int hostX = hr.x + static_cast<int>(scaledX);
     int hostY = hr.y + static_cast<int>(scaledY);
-    hostX = std::max(hr.x, std::min(hostX, hr.x + hr.width - 1));
-    hostY = std::max(hr.y, std::min(hostY, hr.y + hr.height - 1));
+    hostX = (std::max)(hr.x, (std::min)(hostX, hr.x + hr.width - 1));
+    hostY = (std::max)(hr.y, (std::min)(hostY, hr.y + hr.height - 1));
 
-    result.x = std::max(0, std::min(hostX - desktop.x, desktop.width - 1));
-    result.y = std::max(0, std::min(hostY - desktop.y, desktop.height - 1));
+    result.x = (std::max)(0, (std::min)(hostX - desktop.x, desktop.width - 1));
+    result.y = (std::max)(0, (std::min)(hostY - desktop.y, desktop.height - 1));
     result.valid = true;
     return result;
 }
@@ -668,21 +668,21 @@ inline CursorPosition localCursorToVirtualDesktop(
         !assignment.bounds.valid() || !assignment.desktop.valid()) {
         return result;
     }
-    const int lx = std::max(localRect.x, std::min(localX, localRect.x + localRect.width - 1));
-    const int ly = std::max(localRect.y, std::min(localY, localRect.y + localRect.height - 1));
+    const int lx = (std::max)(localRect.x, (std::min)(localX, localRect.x + localRect.width - 1));
+    const int ly = (std::max)(localRect.y, (std::min)(localY, localRect.y + localRect.height - 1));
     const int64_t scaledX =
         (static_cast<int64_t>(lx - localRect.x) * assignment.bounds.width) / localRect.width;
     const int64_t scaledY =
         (static_cast<int64_t>(ly - localRect.y) * assignment.bounds.height) / localRect.height;
     int hostX = assignment.bounds.x + static_cast<int>(scaledX);
     int hostY = assignment.bounds.y + static_cast<int>(scaledY);
-    hostX = std::max(assignment.bounds.x,
-                     std::min(hostX, assignment.bounds.x + assignment.bounds.width - 1));
-    hostY = std::max(assignment.bounds.y,
-                     std::min(hostY, assignment.bounds.y + assignment.bounds.height - 1));
-    result.x = std::max(0, std::min(hostX - assignment.desktop.x,
+    hostX = (std::max)(assignment.bounds.x,
+                     (std::min)(hostX, assignment.bounds.x + assignment.bounds.width - 1));
+    hostY = (std::max)(assignment.bounds.y,
+                     (std::min)(hostY, assignment.bounds.y + assignment.bounds.height - 1));
+    result.x = (std::max)(0, (std::min)(hostX - assignment.desktop.x,
                                     assignment.desktop.width - 1));
-    result.y = std::max(0, std::min(hostY - assignment.desktop.y,
+    result.y = (std::max)(0, (std::min)(hostY - assignment.desktop.y,
                                     assignment.desktop.height - 1));
     result.referenceWidth = assignment.desktop.width;
     result.referenceHeight = assignment.desktop.height;
