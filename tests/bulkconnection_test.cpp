@@ -13,11 +13,25 @@
 #include <openssl/rsa.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#include <ws2tcpip.h>
+#include <fcntl.h>
+#include <io.h>
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -45,6 +59,178 @@ std::atomic<int> failures{0};
             ++failures; \
         } \
     } while (false)
+
+#ifdef _WIN32
+using SocketHandle = SOCKET;
+using SocketLength = int;
+constexpr SocketHandle invalidSocket = INVALID_SOCKET;
+#else
+using SocketHandle = int;
+using SocketLength = socklen_t;
+constexpr SocketHandle invalidSocket = -1;
+#endif
+
+struct SocketRuntime
+{
+    SocketRuntime()
+    {
+#ifdef _WIN32
+        WSADATA data{};
+        ready = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+#endif
+    }
+
+    ~SocketRuntime()
+    {
+#ifdef _WIN32
+        if (ready) {
+            WSACleanup();
+        }
+#endif
+    }
+
+    bool ready = true;
+};
+
+bool validSocket(SocketHandle socket)
+{
+    return socket != invalidSocket;
+}
+
+SocketHandle socketCreateTcp()
+{
+    return ::socket(AF_INET, SOCK_STREAM, 0);
+}
+
+void socketReuseAddress(SocketHandle socket)
+{
+    int reuse = 1;
+    ::setsockopt(socket, SOL_SOCKET, SO_REUSEADDR,
+                 reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+}
+
+void socketReceiveTimeout(SocketHandle socket, int timeoutMs)
+{
+#ifdef _WIN32
+    DWORD timeout = static_cast<DWORD>(timeoutMs);
+#else
+    timeval timeout{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
+#endif
+    ::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO,
+                 reinterpret_cast<const char*>(&timeout), static_cast<int>(sizeof(timeout)));
+}
+
+int socketPoll(SocketHandle socket, int timeoutMs)
+{
+    pollfd item{socket, POLLIN, 0};
+#ifdef _WIN32
+    return WSAPoll(&item, 1, timeoutMs);
+#else
+    return ::poll(&item, 1, timeoutMs);
+#endif
+}
+
+std::ptrdiff_t socketReceive(SocketHandle socket, void* data, std::size_t size)
+{
+    const int amount = static_cast<int>((std::min)(size, static_cast<std::size_t>(0x70000000)));
+#ifdef _WIN32
+    return static_cast<std::ptrdiff_t>(::recv(socket, static_cast<char*>(data), amount, 0));
+#else
+    return static_cast<std::ptrdiff_t>(::recv(socket, data, static_cast<size_t>(amount), 0));
+#endif
+}
+
+std::ptrdiff_t socketSend(SocketHandle socket, const void* data, std::size_t size)
+{
+    const int amount = static_cast<int>((std::min)(size, static_cast<std::size_t>(0x70000000)));
+#ifdef _WIN32
+    return static_cast<std::ptrdiff_t>(::send(socket, static_cast<const char*>(data), amount, 0));
+#else
+    return static_cast<std::ptrdiff_t>(::send(socket, data, static_cast<size_t>(amount), 0));
+#endif
+}
+
+void socketShutdown(SocketHandle socket)
+{
+#ifdef _WIN32
+    ::shutdown(socket, SD_BOTH);
+#else
+    ::shutdown(socket, SHUT_RDWR);
+#endif
+}
+
+void socketClose(SocketHandle socket)
+{
+#ifdef _WIN32
+    ::closesocket(socket);
+#else
+    ::close(socket);
+#endif
+}
+
+void fileClose(int fd)
+{
+#ifdef _WIN32
+    _close(fd);
+#else
+    ::close(fd);
+#endif
+}
+
+std::ptrdiff_t fileRead(int fd, void* data, std::size_t size)
+{
+    const unsigned int amount = static_cast<unsigned int>(
+        (std::min)(size, static_cast<std::size_t>(0x70000000)));
+#ifdef _WIN32
+    return static_cast<std::ptrdiff_t>(_read(fd, data, amount));
+#else
+    return static_cast<std::ptrdiff_t>(::read(fd, data, amount));
+#endif
+}
+
+int fileDuplicate(int fd)
+{
+#ifdef _WIN32
+    return _dup(fd);
+#else
+    return ::dup(fd);
+#endif
+}
+
+void fileReplace(int source, int target)
+{
+#ifdef _WIN32
+    _dup2(source, target);
+#else
+    ::dup2(source, target);
+#endif
+}
+
+int createFilePipe(int descriptors[2])
+{
+#ifdef _WIN32
+    return _pipe(descriptors, 4096, _O_BINARY);
+#else
+    return ::pipe(descriptors);
+#endif
+}
+
+#ifdef _WIN32
+std::wstring pathFromDescriptor(int fd)
+{
+    const HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    if (handle == INVALID_HANDLE_VALUE) {
+        return {};
+    }
+    std::vector<wchar_t> path(32768);
+    const DWORD length = GetFinalPathNameByHandleW(handle, path.data(),
+        static_cast<DWORD>(path.size()), FILE_NAME_NORMALIZED);
+    if (length == 0 || length >= path.size()) {
+        return {};
+    }
+    return std::wstring(path.data(), length);
+}
+#endif
 
 using Clock = std::chrono::steady_clock;
 
@@ -178,27 +364,30 @@ struct HostState
 class HostSession
 {
 public:
-    HostSession(int listener, SSL_CTX* context, std::string token) : token_(std::move(token))
+    HostSession(SocketHandle listener, SSL_CTX* context, std::string token) : token_(std::move(token))
     {
         fd_ = accept(listener, nullptr, nullptr);
-        if (fd_ < 0) {
+        if (!validSocket(fd_)) {
             return;
         }
-        timeval timeout{2, 0};
-        setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        socketReceiveTimeout(fd_, 2000);
         ssl_ = SSL_new(context);
-        SSL_set_fd(ssl_, fd_);
+        SSL_set_fd(ssl_, static_cast<int>(fd_));
         if (SSL_accept(ssl_) != 1) {
             return;
         }
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+        X509* peer = SSL_get1_peer_certificate(ssl_);
+#else
         X509* peer = SSL_get_peer_certificate(ssl_);
+#endif
         CHECK(peer != nullptr && X509_cmp(peer, clientCertificate->cert) == 0);
         X509_free(peer);
         productivity::bulk::HttpRequestParser parser;
         std::array<std::uint8_t, 32768> input{};
         bool complete = false;
         for (int i = 0; i < 100 && !complete; ++i) {
-            const int amount = SSL_read(ssl_, input.data(), input.size());
+            const int amount = SSL_read(ssl_, input.data(), static_cast<int>(input.size()));
             if (amount <= 0) {
                 return;
             }
@@ -240,8 +429,8 @@ public:
         if (ssl_ != nullptr) {
             SSL_free(ssl_);
         }
-        if (fd_ >= 0) {
-            close(fd_);
+        if (validSocket(fd_)) {
+            socketClose(fd_);
         }
     }
 
@@ -268,11 +457,10 @@ public:
                 return false;
             }
         } while (link_->mux().has_output());
-        pollfd waiting{fd_, POLLIN, 0};
-        if (poll(&waiting, 1, 2) <= 0 && SSL_pending(ssl_) == 0) {
+        if (socketPoll(fd_, 2) <= 0 && SSL_pending(ssl_) == 0) {
             return true;
         }
-        const int amount = SSL_read(ssl_, bytes.data(), bytes.size());
+        const int amount = SSL_read(ssl_, bytes.data(), static_cast<int>(bytes.size()));
         if (amount <= 0) {
             return false;
         }
@@ -281,16 +469,15 @@ public:
 
     bool readSilently()
     {
-        pollfd waiting{fd_, POLLIN, 0};
-        if (poll(&waiting, 1, 2) <= 0) {
+        if (socketPoll(fd_, 2) <= 0) {
             return true;
         }
         std::array<std::uint8_t, 32768> bytes{};
-        return SSL_read(ssl_, bytes.data(), bytes.size()) > 0;
+        return SSL_read(ssl_, bytes.data(), static_cast<int>(bytes.size())) > 0;
     }
 
 private:
-    int fd_ = -1;
+    SocketHandle fd_ = invalidSocket;
     SSL* ssl_ = nullptr;
     std::string token_;
     std::string requestHost_;
@@ -307,16 +494,15 @@ public:
                bool acceptToken = true, int connections = 1, quint16 requestedPort = 0) :
         context_(makeContext(*serverCertificate, clientCertificate->cert, true))
     {
-        listener_ = socket(AF_INET, SOCK_STREAM, 0);
-        int reuse = 1;
-        setsockopt(listener_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        listener_ = socketCreateTcp();
+        socketReuseAddress(listener_);
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         address.sin_port = htons(requestedPort);
         CHECK(bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
         CHECK(listen(listener_, 8) == 0);
-        socklen_t size = sizeof(address);
+        SocketLength size = sizeof(address);
         CHECK(getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &size) == 0);
         port_ = ntohs(address.sin_port);
         thread_ = std::thread([this, handler, acceptToken, connections] {
@@ -334,10 +520,10 @@ public:
 
     ~HostServer()
     {
-        if (listener_ >= 0) {
-            shutdown(listener_, SHUT_RDWR);
-            close(listener_);
-            listener_ = -1;
+        if (validSocket(listener_)) {
+            socketShutdown(listener_);
+            socketClose(listener_);
+            listener_ = invalidSocket;
         }
         if (thread_.joinable()) {
             thread_.join();
@@ -353,7 +539,7 @@ public:
     bool closing() const { return closing_.load(); }
 
 private:
-    int listener_ = -1;
+    SocketHandle listener_ = invalidSocket;
     SSL_CTX* context_ = nullptr;
     std::thread thread_;
     quint16 port_ = 0;
@@ -375,6 +561,9 @@ struct ReceivedClipboard
 {
     std::mutex mutex;
     std::vector<std::uint8_t> bytes;
+#ifdef _WIN32
+    std::wstring temporaryPath;
+#endif
     std::atomic<int> count{0};
 };
 
@@ -385,17 +574,23 @@ BulkConnection::Callbacks clientCallbacks(ReceivedClipboard& received)
         std::vector<std::uint8_t> data(static_cast<size_t>(total));
         size_t position = 0;
         while (position < data.size()) {
-            const ssize_t amount = read(fd, data.data() + position, data.size() - position);
+            const std::ptrdiff_t amount = fileRead(fd, data.data() + position, data.size() - position);
             if (amount <= 0) {
                 break;
             }
             position += static_cast<size_t>(amount);
         }
-        close(fd);
+#ifdef _WIN32
+        const std::wstring temporaryPath = pathFromDescriptor(fd);
+#endif
+        fileClose(fd);
         data.resize(position);
         {
             std::lock_guard<std::mutex> lock(received.mutex);
             received.bytes = std::move(data);
+#ifdef _WIN32
+            received.temporaryPath = temporaryPath;
+#endif
         }
         ++received.count;
     };
@@ -455,13 +650,13 @@ class EchoServer
 public:
     EchoServer()
     {
-        listener_ = socket(AF_INET, SOCK_STREAM, 0);
+        listener_ = socketCreateTcp();
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         CHECK(bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
         CHECK(listen(listener_, 1) == 0);
-        socklen_t length = sizeof(address);
+        SocketLength length = sizeof(address);
         CHECK(getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
         port_ = ntohs(address.sin_port);
         thread_ = std::thread([this] { run(); });
@@ -469,17 +664,17 @@ public:
 
     ~EchoServer()
     {
-        shutdown(listener_, SHUT_RDWR);
-        close(listener_);
-        if (client_ >= 0) {
-            shutdown(client_, SHUT_RDWR);
+        socketShutdown(listener_);
+        socketClose(listener_);
+        if (validSocket(client_)) {
+            socketShutdown(client_);
         }
         if (thread_.joinable()) {
             thread_.join();
         }
-        if (client_ >= 0) {
-            close(client_);
-            client_ = -1;
+        if (validSocket(client_)) {
+            socketClose(client_);
+            client_ = invalidSocket;
         }
     }
 
@@ -490,24 +685,23 @@ private:
     void run()
     {
         client_ = accept(listener_, nullptr, nullptr);
-        if (client_ < 0) {
+        if (!validSocket(client_)) {
             return;
         }
         connected_ = true;
         std::array<std::uint8_t, 16384> buffer{};
         while (true) {
-            pollfd item{client_, POLLIN, 0};
-            if (poll(&item, 1, 20) <= 0) {
+            if (socketPoll(client_, 20) <= 0) {
                 continue;
             }
-            const ssize_t amount = recv(client_, buffer.data(), buffer.size(), 0);
+            const std::ptrdiff_t amount = socketReceive(client_, buffer.data(), buffer.size());
             if (amount <= 0) {
                 break;
             }
-            ssize_t sent = 0;
+            std::ptrdiff_t sent = 0;
             while (sent < amount) {
-                const ssize_t count = send(client_, buffer.data() + sent,
-                                           static_cast<size_t>(amount - sent), 0);
+                const std::ptrdiff_t count = socketSend(client_, buffer.data() + sent,
+                                                        static_cast<size_t>(amount - sent));
                 if (count <= 0) {
                     return;
                 }
@@ -516,8 +710,8 @@ private:
         }
     }
 
-    int listener_ = -1;
-    std::atomic<int> client_{-1};
+    SocketHandle listener_ = invalidSocket;
+    std::atomic<SocketHandle> client_{invalidSocket};
     std::thread thread_;
     quint16 port_ = 0;
     std::atomic<bool> connected_{false};
@@ -535,31 +729,31 @@ public:
     StdoutCapture()
     {
         std::fflush(stdout);
-        saved_ = dup(STDOUT_FILENO);
-        CHECK(pipe(pipe_) == 0);
-        dup2(pipe_[1], STDOUT_FILENO);
-        close(pipe_[1]);
+        saved_ = fileDuplicate(1);
+        CHECK(createFilePipe(pipe_) == 0);
+        fileReplace(pipe_[1], 1);
+        fileClose(pipe_[1]);
         pipe_[1] = -1;
     }
 
     std::string finish()
     {
         std::fflush(stdout);
-        dup2(saved_, STDOUT_FILENO);
-        close(saved_);
+        fileReplace(saved_, 1);
+        fileClose(saved_);
         saved_ = -1;
-        close(pipe_[1]);
+        fileClose(pipe_[1]);
         pipe_[1] = -1;
         std::string output;
         std::array<char, 1024> buffer{};
         while (true) {
-            const ssize_t amount = read(pipe_[0], buffer.data(), buffer.size());
+            const std::ptrdiff_t amount = fileRead(pipe_[0], buffer.data(), buffer.size());
             if (amount <= 0) {
                 break;
             }
             output.append(buffer.data(), static_cast<size_t>(amount));
         }
-        close(pipe_[0]);
+        fileClose(pipe_[0]);
         pipe_[0] = -1;
         return output;
     }
@@ -771,6 +965,20 @@ void testClipboardOverHostname()
         std::lock_guard<std::mutex> lock(received.mutex);
         CHECK(received.bytes == hostBytes);
     }
+#ifdef _WIN32
+    std::wstring temporaryPath;
+    {
+        std::lock_guard<std::mutex> lock(received.mutex);
+        temporaryPath = received.temporaryPath;
+    }
+    CHECK(!temporaryPath.empty());
+    CHECK(waitUntil([&] {
+        if (temporaryPath.empty() || GetFileAttributesW(temporaryPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return false;
+        }
+        return GetLastError() == ERROR_FILE_NOT_FOUND;
+    }, 2000));
+#endif
     CHECK(server.requestHost() == "localhost:" + std::to_string(server.port()));
     client.stop();
 }
@@ -804,6 +1012,8 @@ extern "C" void SDL_LogWarn(int, const char*, ...) {}
 int main(int argc, char** argv)
 {
     QCoreApplication application(argc, argv);
+    SocketRuntime sockets;
+    CHECK(sockets.ready);
     Certificate client = makeCertificate("bulk-test-client");
     Certificate server = makeCertificate("localhost");
     clientCertificate = &client;
@@ -822,5 +1032,8 @@ int main(int argc, char** argv)
     testSendStopRaces();
     delete clientTlsConfiguration;
     delete IdentityManager::get();
+    if (failures.load() == 0) {
+        std::printf("PASS: 8 bulkconnection cases\n");
+    }
     return failures.load() == 0 ? 0 : 1;
 }
