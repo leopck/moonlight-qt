@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <io.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -913,7 +914,53 @@ int main() {
     receiver.stop();
   }
 
-  std::cout << "PASS: Moonlight MSVC native Win32 clipboard smoke tests (11/11)\n";
+  // 12. Two sessions that pass each copy on to the other must not send it in circles,
+  //     but the same text copied again by the user is sent again.
+  {
+    Manager first;
+    Manager second;
+    std::atomic<int> sent{0};
+    const auto connect = [&sent](Manager &from, Manager &to) {
+      return from.start(
+          [&](std::uint32_t f, std::uint64_t t, int fd) {
+            ++sent;
+            to.applyRemote(f, t, fd);
+          },
+          {}, logStartFailure,
+          [&](std::uint32_t f, Bytes &&bytes) {
+            ++sent;
+            return to.applyRemoteBuffer(f, std::move(bytes));
+          },
+          {});
+    };
+    if (!connect(first, second) || !connect(second, first)) {
+      std::cerr << "FAIL [12]: start()\n";
+      return 71;
+    }
+    const Bytes text = wideBytes(L"Copied once by the user");
+    int before = 0;
+    for (int round = 0; round < 2; ++round) {
+      if (!writeClipboardFormats({{CF_UNICODETEXT, text}})) {
+        std::cerr << "FAIL [12]: local copy\n";
+        return 72;
+      }
+      std::this_thread::sleep_for(std::chrono::seconds(4));
+      const int now = sent;
+      if (now == before || now > before + 4) {
+        std::cerr << "FAIL [12]: round " << round << " sent " << now - before << " times\n";
+        return 73;
+      }
+      before = now;
+    }
+    first.stop();
+    second.stop();
+    if (readClipboardFormat(CF_UNICODETEXT) != text) {
+      std::cerr << "FAIL [12]: the text changed\n";
+      return 74;
+    }
+  }
+
+  std::cout << "PASS: Moonlight MSVC native Win32 clipboard smoke tests (12/12)\n";
   return 0;
 }
 #else
