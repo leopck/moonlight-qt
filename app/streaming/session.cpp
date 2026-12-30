@@ -1,6 +1,7 @@
 #include "session.h"
 #include "settings/streamingpreferences.h"
 #include "streaming/streamutils.h"
+#include "streaming/monitorprocesses.h"
 #include "clipboardmanager.h"
 #include "backend/richpresencemanager.h"
 
@@ -30,6 +31,8 @@
 #define SDL_CODE_GAMECONTROLLER_SET_CONTROLLER_LED 104
 #define SDL_CODE_GAMECONTROLLER_SET_ADAPTIVE_TRIGGERS 105
 #define SDL_CODE_CONNECTION_TERMINATED 106
+#define SDL_CODE_MONITOR_FAILED 107
+#define SDL_CODE_CHILD_QUIT 108
 #define SDL_CODE_CONNECTION_STATUS 120
 
 #include <chrono>
@@ -49,8 +52,10 @@
 #include <QCursor>
 #include <QScreen>
 
+#include <algorithm>
 #include <math.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 #include <utility>
 
@@ -84,12 +89,41 @@ CONNECTION_LISTENER_CALLBACKS Session::k_ConnCallbacks = {
 Session* Session::s_ActiveSession;
 QSemaphore Session::s_ActiveSessionSemaphore(1);
 
+struct MonitorFailurePayload {
+    QString displayId;
+    QString displayName;
+    QString reason;
+};
+
+struct ChildQuitPayload {
+    bool quitAndExit;
+};
+
+static int arInitSecondary(int, const POPUS_MULTISTREAM_CONFIGURATION, void*, int)
+{
+    return 0;
+}
+
+static void arCleanupSecondary()
+{
+}
+
+static void arDecodeAndPlaySampleSecondary(char*, int)
+{
+}
+
 static void drainPendingSessionEvents()
 {
     SDL_Event event;
     while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_USEREVENT, SDL_USEREVENT) > 0) {
         if (event.user.code == SDL_CODE_GAMECONTROLLER_SET_ADAPTIVE_TRIGGERS) {
             SDL_free(event.user.data2);
+        }
+        else if (event.user.code == SDL_CODE_MONITOR_FAILED) {
+            delete static_cast<MonitorFailurePayload*>(event.user.data1);
+        }
+        else if (event.user.code == SDL_CODE_CHILD_QUIT) {
+            delete static_cast<ChildQuitPayload*>(event.user.data1);
         }
     }
 
@@ -113,6 +147,15 @@ void Session::clStageFailed(int stage, int errorCode)
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                     "Reconnection failed at %s: %d",
                     LiGetStageName(stage), errorCode);
+        return;
+    }
+
+    if (s_ActiveSession->m_IsSecondary) {
+        // Secondary sessions have no visible error dialog; the primary reports
+        // which monitor failed.
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "Secondary session failed at %s: %d",
+                     LiGetStageName(stage), errorCode);
         return;
     }
 
@@ -159,26 +202,26 @@ void Session::handleConnectionTerminated(int errorCode)
         char ports[128];
         SDL_assert(portFlags != 0);
         LiStringifyPortFlags(portFlags, ", ", ports, sizeof(ports));
-        emit displayLaunchError(tr("No video received from host.") + "\n\n" +
+        reportLaunchError(tr("No video received from host.") + "\n\n" +
                                 tr("Check your firewall and port forwarding rules for port(s): %1").arg(ports));
         break;
     }
 
     case ML_ERROR_NO_VIDEO_FRAME:
         m_UnexpectedTermination = true;
-        emit displayLaunchError(tr("Your network connection isn't performing well. Reduce your video bitrate setting or try a faster connection."));
+        reportLaunchError(tr("Your network connection isn't performing well. Reduce your video bitrate setting or try a faster connection."));
         break;
 
     case ML_ERROR_PROTECTED_CONTENT:
     case ML_ERROR_UNEXPECTED_EARLY_TERMINATION:
         m_UnexpectedTermination = true;
-        emit displayLaunchError(tr("Something went wrong on your host PC when starting the stream.") + "\n\n" +
+        reportLaunchError(tr("Something went wrong on your host PC when starting the stream.") + "\n\n" +
                                 tr("Make sure you don't have any DRM-protected content open on your host PC. You can also try restarting your host PC."));
         break;
 
     case ML_ERROR_FRAME_CONVERSION:
         m_UnexpectedTermination = true;
-        emit displayLaunchError(tr("The host PC reported a fatal video encoding error.") + "\n\n" +
+        reportLaunchError(tr("The host PC reported a fatal video encoding error.") + "\n\n" +
                                 tr("Try disabling HDR mode, changing the streaming resolution, or changing your host PC's display resolution."));
         break;
 
@@ -187,7 +230,7 @@ void Session::handleConnectionTerminated(int errorCode)
 
         // We'll assume large errors are hex values
         bool hexError = errorCode < -1000 || errorCode > 1000;
-        emit displayLaunchError(tr("Connection terminated") + "\n\n" +
+        reportLaunchError(tr("Connection terminated") + "\n\n" +
                                 tr("Error code: %1").arg(hexError ? QString::asprintf("%08x", (unsigned int)errorCode) :
                                                                     QString::number(errorCode)));
         break;
@@ -750,16 +793,46 @@ bool Session::initialize(QQuickWindow* qtWindow)
     // on macOS.
     SDL_StopTextInput();
 
+    m_IsSecondary = m_Preferences->isSecondary();
+    m_MonitorIndex = qEnvironmentVariableIntValue("MOONLIGHT_MONITOR_INDEX");
+    loadLocalDisplays();
+    if (!m_Preferences->cliDisplayMap.isEmpty()) {
+        std::vector<productivity::HostDisplay> hosts;
+        std::vector<productivity::LocalDisplay> locals;
+        productivity::DisplayMapping mapping;
+        std::string mapError;
+        if (productivity::parseDisplayMap(m_Preferences->cliDisplayMap.toStdString(),
+                                          hosts, locals, mapping, &mapError)) {
+            m_HostDisplays = std::move(hosts);
+            m_LocalDisplays = std::move(locals);
+            m_DisplayMapping = std::move(mapping);
+            m_DisplayListLoaded = true;
+        }
+        else {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Ignoring invalid display map: %s", mapError.c_str());
+        }
+    }
+    if (!m_Preferences->cliDisplay.isEmpty()) {
+        m_DisplayId = m_Preferences->cliDisplay;
+    }
+    chooseAssignedHostDisplay();
+    updateDisplayPlanFlags();
+
     LiInitializeStreamConfiguration(&m_StreamConfig);
     m_StreamConfig.width = m_Preferences->width;
     m_StreamConfig.height = m_Preferences->height;
 #ifdef Q_OS_WIN32
-    if (m_Preferences->shareClipboard) {
+    if (!m_IsSecondary && m_Preferences->shareClipboard) {
         m_StreamConfig.clientFeatures |= LI_FF_CLIPBOARD_V1 | LI_FF_CLIPBOARD_EXT_FORMATS_V1;
     }
 #endif
-    if (m_Preferences->spanAllDisplays) {
+    if (!m_IsSecondary && m_Preferences->displayMode == StreamingPreferences::DM_COMBINED) {
         m_StreamConfig.clientFeatures |= LI_FF_COMBINED_DISPLAY_V1;
+    }
+    if (m_Preferences->displayMode == StreamingPreferences::DM_SEPARATE ||
+        !m_Preferences->cliDisplay.isEmpty() || m_IsSecondary) {
+        m_StreamConfig.clientFeatures |= LI_FF_PER_MONITOR_V1;
     }
 
     int x, y, width, height;
@@ -782,6 +855,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
 
     m_StreamConfig.fps = m_Preferences->fps;
     m_StreamConfig.bitrate = m_Preferences->bitrateKbps;
+    applyMappedStreamBudget();
 
 #ifndef STEAM_LINK
     // Opt-in to all encryption features if we detect that the platform
@@ -816,9 +890,17 @@ bool Session::initialize(QQuickWindow* qtWindow)
     }
 
     LiInitializeAudioCallbacks(&m_AudioCallbacks);
-    m_AudioCallbacks.init = arInit;
-    m_AudioCallbacks.cleanup = arCleanup;
-    m_AudioCallbacks.decodeAndPlaySample = arDecodeAndPlaySample;
+    if (m_IsSecondary) {
+        // Secondary sessions never open or play an audio device.
+        m_AudioCallbacks.init = arInitSecondary;
+        m_AudioCallbacks.cleanup = arCleanupSecondary;
+        m_AudioCallbacks.decodeAndPlaySample = arDecodeAndPlaySampleSecondary;
+    }
+    else {
+        m_AudioCallbacks.init = arInit;
+        m_AudioCallbacks.cleanup = arCleanup;
+        m_AudioCallbacks.decodeAndPlaySample = arDecodeAndPlaySample;
+    }
     m_AudioCallbacks.capabilities = getAudioRendererCapabilities(m_StreamConfig.audioConfiguration);
 
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
@@ -888,8 +970,223 @@ bool Session::initialize(QQuickWindow* qtWindow)
     return true;
 }
 
+void Session::reportLaunchError(const QString& text)
+{
+    if (m_IsSecondary) {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s", text.toUtf8().constData());
+        return;
+    }
+    emit displayLaunchError(text);
+}
+
+void Session::loadLocalDisplays()
+{
+    m_LocalDisplays.clear();
+    const int numDisplays = SDL_GetNumVideoDisplays();
+    for (int i = 0; i < numDisplays; ++i) {
+        SDL_Rect bounds;
+        if (SDL_GetDisplayBounds(i, &bounds) != 0) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "SDL_GetDisplayBounds(%d) failed: %s", i, SDL_GetError());
+            continue;
+        }
+        productivity::LocalDisplay local;
+        local.index = i;
+        local.bounds = {bounds.x, bounds.y, bounds.w, bounds.h};
+        local.primary = local.bounds.contains(0, 0);
+        m_LocalDisplays.push_back(local);
+    }
+    bool havePrimary = false;
+    for (const auto& local : m_LocalDisplays) {
+        if (local.primary) {
+            havePrimary = true;
+            break;
+        }
+    }
+    if (!havePrimary && !m_LocalDisplays.empty()) {
+        m_LocalDisplays[0].primary = true;
+    }
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Found %d local display(s)", static_cast<int>(m_LocalDisplays.size()));
+}
+
+void Session::chooseAssignedHostDisplay()
+{
+    m_AssignedHostIndex = -1;
+    if (m_HostDisplays.empty()) {
+        return;
+    }
+    if (!m_DisplayId.isEmpty()) {
+        for (std::size_t i = 0; i < m_HostDisplays.size(); ++i) {
+            if (QString::fromStdString(m_HostDisplays[i].id) == m_DisplayId) {
+                m_AssignedHostIndex = static_cast<int>(i);
+                break;
+            }
+        }
+        if (m_AssignedHostIndex < 0) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Requested host display is not in /displaylist");
+        }
+    }
+    if (m_AssignedHostIndex < 0) {
+        for (std::size_t i = 0; i < m_HostDisplays.size(); ++i) {
+            if (m_HostDisplays[i].active) {
+                m_AssignedHostIndex = static_cast<int>(i);
+                break;
+            }
+        }
+        if (m_AssignedHostIndex < 0) {
+            m_AssignedHostIndex = productivity::primaryHostIndex(m_HostDisplays);
+        }
+        if (m_AssignedHostIndex >= 0 &&
+            (m_Preferences->displayMode == StreamingPreferences::DM_SEPARATE || m_IsSecondary)) {
+            // Remember the current display so a reconnect pins the same one.
+            m_DisplayId = QString::fromStdString(
+                m_HostDisplays[static_cast<std::size_t>(m_AssignedHostIndex)].id);
+        }
+    }
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Assigned host display index %d (%s)",
+                m_AssignedHostIndex,
+                m_AssignedHostIndex >= 0 ?
+                    m_HostDisplays[static_cast<std::size_t>(m_AssignedHostIndex)].name.c_str() : "");
+}
+
+void Session::updateDisplayPlanFlags()
+{
+    m_PerMonitorActive = false;
+    m_ExtraMovableWindow = false;
+    if (m_AssignedHostIndex < 0 ||
+        static_cast<std::size_t>(m_AssignedHostIndex) >= m_HostDisplays.size() ||
+        m_DisplayMapping.hostToLocal.size() != m_HostDisplays.size() ||
+        m_LocalDisplays.empty()) {
+        return;
+    }
+    m_PerMonitorActive = true;
+    const int localIndex =
+        m_DisplayMapping.hostToLocal[static_cast<std::size_t>(m_AssignedHostIndex)];
+    if (localIndex < 0 || static_cast<std::size_t>(localIndex) >= m_LocalDisplays.size()) {
+        m_ExtraMovableWindow = true;
+    }
+}
+
+void Session::clearPerMonitorPlan()
+{
+    m_HostDisplays.clear();
+    m_DisplayMapping = {};
+    m_DisplayListLoaded = false;
+    m_AssignedHostIndex = -1;
+    m_PerMonitorActive = false;
+    m_ExtraMovableWindow = false;
+}
+
+void Session::applyMappedStreamBudget()
+{
+    if (m_HostDisplays.empty() || m_AssignedHostIndex < 0 ||
+        static_cast<std::size_t>(m_AssignedHostIndex) >= m_HostDisplays.size()) {
+        return;
+    }
+    const productivity::HostDisplay& assigned =
+        m_HostDisplays[static_cast<std::size_t>(m_AssignedHostIndex)];
+    if (!assigned.hasGeometry || !assigned.bounds.valid()) {
+        return;
+    }
+
+    const bool multiSession =
+        m_Preferences->displayMode == StreamingPreferences::DM_SEPARATE || m_IsSecondary;
+    std::vector<int64_t> pixels;
+    int assignedIndex = m_AssignedHostIndex;
+    if (multiSession) {
+        pixels.reserve(m_HostDisplays.size());
+        for (const productivity::HostDisplay& host : m_HostDisplays) {
+            int64_t pixelCount = 0;
+            if (host.hasGeometry && host.bounds.valid()) {
+                pixelCount = static_cast<int64_t>(host.bounds.width) * host.bounds.height;
+            }
+            pixels.push_back(pixelCount);
+        }
+    }
+    else {
+        pixels.push_back(static_cast<int64_t>(assigned.bounds.width) *
+                         assigned.bounds.height);
+        assignedIndex = 0;
+    }
+    const std::vector<int> split =
+        productivity::splitBitrateByPixels(pixels, m_Preferences->bitrateKbps);
+    if (assignedIndex < 0 || assignedIndex >= static_cast<int>(split.size())) {
+        return;
+    }
+    m_StreamConfig.width = assigned.bounds.width;
+    m_StreamConfig.height = assigned.bounds.height;
+    m_StreamConfig.bitrate = split[static_cast<std::size_t>(assignedIndex)];
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Pinned display stream: %dx%d at %d kbps (configured total %d kbps)",
+                m_StreamConfig.width, m_StreamConfig.height,
+                m_StreamConfig.bitrate, m_Preferences->bitrateKbps);
+}
+
+void Session::applyPinnedStreamBudget()
+{
+    if (!m_LaunchAssignment.present || !m_LaunchAssignment.bounds.valid()) {
+        return;
+    }
+    if ((m_Preferences->displayMode == StreamingPreferences::DM_SEPARATE || m_IsSecondary) &&
+        !m_HostDisplays.empty()) {
+        if (!m_LaunchAssignment.id.empty()) {
+            for (std::size_t i = 0; i < m_HostDisplays.size(); ++i) {
+                if (m_HostDisplays[i].id == m_LaunchAssignment.id) {
+                    m_AssignedHostIndex = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        if (m_AssignedHostIndex >= 0 &&
+            static_cast<std::size_t>(m_AssignedHostIndex) < m_HostDisplays.size() &&
+            m_HostDisplays[static_cast<std::size_t>(m_AssignedHostIndex)].id ==
+                m_LaunchAssignment.id) {
+            productivity::HostDisplay& assigned =
+                m_HostDisplays[static_cast<std::size_t>(m_AssignedHostIndex)];
+            assigned.bounds = m_LaunchAssignment.bounds;
+            assigned.hasGeometry = true;
+            m_DisplayMapping = productivity::mapDisplays(m_HostDisplays, m_LocalDisplays);
+            updateDisplayPlanFlags();
+            if (m_IsSecondary) {
+                applyMappedStreamBudget();
+                return;
+            }
+        }
+    }
+
+    const int64_t ownPixels =
+        static_cast<int64_t>(m_LaunchAssignment.bounds.width) *
+        m_LaunchAssignment.bounds.height;
+    m_StreamConfig.width = m_LaunchAssignment.bounds.width;
+    m_StreamConfig.height = m_LaunchAssignment.bounds.height;
+    m_StreamConfig.bitrate = productivity::displayBitrateKbps(
+        m_Preferences->bitrateKbps, ownPixels, m_LaunchAssignment.totalPixels);
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Pinned display stream: %dx%d at %d kbps (configured total %d kbps)",
+                m_StreamConfig.width, m_StreamConfig.height,
+                m_StreamConfig.bitrate, m_Preferences->bitrateKbps);
+}
+
+void Session::handleChildQuit(bool quitAndExit)
+{
+    if (quitAndExit) {
+        setShouldExit(true);
+    }
+    SDL_Event quitEvent = {};
+    quitEvent.type = SDL_QUIT;
+    quitEvent.quit.timestamp = SDL_GetTicks();
+    SDL_PushEvent(&quitEvent);
+}
+
 void Session::emitLaunchWarning(QString text)
 {
+    if (m_IsSecondary) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "%s", text.toUtf8().constData());
+        return;
+    }
     if (m_Preferences->configurationWarnings) {
         // Queue this launch warning to be displayed after validation
         m_LaunchWarnings.append(text);
@@ -921,7 +1218,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
     qInfo() << "Server GFE version:" << gfeVersion;
 
     if (!isSupportedServerVersion) {
-        emit displayLaunchError(tr("The version of GeForce Experience on %1 is not supported by this build of Moonlight. You must update Moonlight to stream from %1.").arg(computerName));
+        reportLaunchError(tr("The version of GeForce Experience on %1 is not supported by this build of Moonlight. You must update Moonlight to stream from %1.").arg(computerName));
         return false;
     }
 
@@ -944,7 +1241,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
         // Pascal added support for 8K HEVC encoding support. Maxwell 2 could encode HEVC but only up to 4K.
         // We can't directly identify Pascal, but we can look for HEVC Main10 which was added in the same generation.
         if (maxLumaPixelsHEVC == 0 || !(serverCodecModeSupport & SCM_HEVC_MAIN10)) {
-            emit displayLaunchError(tr("Your host PC's GPU doesn't support streaming video resolutions over 4K."));
+            reportLaunchError(tr("Your host PC's GPU doesn't support streaming video resolutions over 4K."));
             return false;
         }
 
@@ -999,7 +1296,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
     if ((m_StreamConfig.width > 4096 || m_StreamConfig.height > 4096) &&
         isNvidiaServerSoftware &&
         candidateMask == 0) {
-        emit displayLaunchError(tr("Video resolutions over 4K are not supported by the H.264 codec."));
+        reportLaunchError(tr("Video resolutions over 4K are not supported by the H.264 codec."));
         return false;
     }
 
@@ -1079,14 +1376,14 @@ bool Session::validateLaunch(SDL_Window* testWindow)
     auto emitDecoderLaunchError = [this](bool missingHwDecode) {
         if (missingHwDecode) {
             if (m_Preferences->videoCodecConfig == StreamingPreferences::VCC_AUTO) {
-                emit displayLaunchError(tr("Your selection to force hardware decoding cannot be satisfied due to missing hardware decoding support on this PC's GPU."));
+                reportLaunchError(tr("Your selection to force hardware decoding cannot be satisfied due to missing hardware decoding support on this PC's GPU."));
             }
             else {
-                emit displayLaunchError(tr("Your codec selection and force hardware decoding setting are not compatible. This PC's GPU lacks support for decoding your chosen codec."));
+                reportLaunchError(tr("Your codec selection and force hardware decoding setting are not compatible. This PC's GPU lacks support for decoding your chosen codec."));
             }
         }
         else {
-            emit displayLaunchError(tr("Unable to initialize video decoder. Please check your streaming settings and try again."));
+            reportLaunchError(tr("Unable to initialize video decoder. Please check your streaming settings and try again."));
         }
     };
 
@@ -1350,26 +1647,29 @@ bool Session::validateLaunch(SDL_Window* testWindow)
         }
     }
 
-    // Test if audio works at the specified audio configuration
-    bool audioTestPassed = testAudio(m_StreamConfig.audioConfiguration);
+    // Secondary sessions do not play audio or grab gamepads.
+    if (!m_IsSecondary) {
+        // Test if audio works at the specified audio configuration
+        bool audioTestPassed = testAudio(m_StreamConfig.audioConfiguration);
 
-    // Gracefully degrade to stereo if surround sound doesn't work
-    if (!audioTestPassed && CHANNEL_COUNT_FROM_AUDIO_CONFIGURATION(m_StreamConfig.audioConfiguration) > 2) {
-        audioTestPassed = testAudio(AUDIO_CONFIGURATION_STEREO);
-        if (audioTestPassed) {
-            m_StreamConfig.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
-            emitLaunchWarning(tr("Your selected surround sound setting is not supported by the current audio device."));
+        // Gracefully degrade to stereo if surround sound doesn't work
+        if (!audioTestPassed && CHANNEL_COUNT_FROM_AUDIO_CONFIGURATION(m_StreamConfig.audioConfiguration) > 2) {
+            audioTestPassed = testAudio(AUDIO_CONFIGURATION_STEREO);
+            if (audioTestPassed) {
+                m_StreamConfig.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
+                emitLaunchWarning(tr("Your selected surround sound setting is not supported by the current audio device."));
+            }
         }
-    }
 
-    // If nothing worked, warn the user that audio will not work
-    if (!audioTestPassed) {
-        emitLaunchWarning(tr("Failed to open audio device. Audio will be unavailable during this session."));
-    }
+        // If nothing worked, warn the user that audio will not work
+        if (!audioTestPassed) {
+            emitLaunchWarning(tr("Failed to open audio device. Audio will be unavailable during this session."));
+        }
 
-    // Check for unmapped gamepads
-    if (!SdlInputHandler::getUnmappedGamepads().isEmpty()) {
-        emitLaunchWarning(tr("An attached gamepad has no mapping and won't be usable. Visit the Moonlight help to resolve this."));
+        // Check for unmapped gamepads
+        if (!SdlInputHandler::getUnmappedGamepads().isEmpty()) {
+            emitLaunchWarning(tr("An attached gamepad has no mapping and won't be usable. Visit the Moonlight help to resolve this."));
+        }
     }
 
     return true;
@@ -1395,8 +1695,14 @@ private:
 
     void run() override
     {
+        // Secondary sessions never quit the host app and never return to the
+        // Qt/QML UI, where their hidden window could grab gamepads or show a
+        // dialog that nobody can see.
+        const bool isSecondary = m_Session->m_IsSecondary;
+
         // Only quit the running app if our session terminated gracefully
         bool shouldQuit =
+                !isSecondary &&
                 !m_Session->m_UnexpectedTermination &&
                 m_Session->m_Preferences->quitAppAfter;
 
@@ -1407,7 +1713,7 @@ private:
 
         unsigned int portFlags = m_Session->m_TerminationErrorCode != 0 ?
                     LiGetPortFlagsFromTerminationErrorCode(m_Session->m_TerminationErrorCode) : 0;
-        bool runPortTest = m_Session->m_Preferences->detectNetworkBlocking && portFlags != 0;
+        bool runPortTest = !isSecondary && m_Session->m_Preferences->detectNetworkBlocking && portFlags != 0;
         if (runPortTest) {
             // Finish cleanup of the connection state before running the port test
             // so audio playback and background stream threads do not continue while
@@ -1420,11 +1726,13 @@ private:
         }
 
         // Notify the UI
-        if (shouldQuit) {
-            emit m_Session->quitStarting();
-        }
-        else {
-            emit m_Session->sessionFinished(m_Session->m_PortTestResults);
+        if (!isSecondary) {
+            if (shouldQuit) {
+                emit m_Session->quitStarting();
+            }
+            else {
+                emit m_Session->sessionFinished(m_Session->m_PortTestResults);
+            }
         }
 
         // Finish cleanup of the connection state if we didn't already do so above
@@ -1447,8 +1755,8 @@ private:
             emit m_Session->sessionFinished(m_Session->m_PortTestResults);
         }
 
-        // Exit the entire program if requested
-        if (m_Session->m_ShouldExit) {
+        // Exit the entire program if requested or if this is a secondary child.
+        if (m_Session->m_ShouldExit || isSecondary) {
             if (QCoreApplication* app = QCoreApplication::instance()) {
                 QMetaObject::invokeMethod(app, []() {
                     QCoreApplication::quit();
@@ -1507,6 +1815,20 @@ void Session::getWindowDimensions(int desiredWidth, int desiredHeight, bool only
                             "Qt window is not associated with a QScreen!");
             }
         }
+    }
+
+    getWindowDimensionsForDisplay(displayIndex, desiredWidth, desiredHeight,
+                                  onlyPixelPerfect, x, y, width, height);
+}
+
+void Session::getWindowDimensionsForDisplay(int displayIndex,
+                                            int desiredWidth, int desiredHeight,
+                                            bool onlyPixelPerfect,
+                                            int& x, int& y,
+                                            int& width, int& height)
+{
+    if (displayIndex < 0 || displayIndex >= SDL_GetNumVideoDisplays()) {
+        displayIndex = 0;
     }
 
     // Get the usable display bounds
@@ -1683,8 +2005,16 @@ void Session::toggleFullscreen()
         // Keeping internal monitor edges out of the windowing system preserves held-button drags.
         return;
     }
+    if (m_Preferences->displayMode == StreamingPreferences::DM_SEPARATE &&
+        m_LaunchAssignment.present && !m_ExtraMovableWindow) {
+        // Separate mode is always borderless fullscreen, never exclusive.
+        return;
+    }
 
-    bool fullScreen = !(SDL_GetWindowFlags(m_Window) & m_FullScreenFlag);
+    const Uint32 fullScreenFlag =
+        m_Preferences->displayMode == StreamingPreferences::DM_SEPARATE ?
+        SDL_WINDOW_FULLSCREEN_DESKTOP : m_FullScreenFlag;
+    bool fullScreen = !(SDL_GetWindowFlags(m_Window) & fullScreenFlag);
 
 #if defined(Q_OS_WIN32) || defined(Q_OS_DARWIN)
     // Destroy the video decoder before toggling full-screen because D3D9 can try
@@ -1708,7 +2038,7 @@ void Session::toggleFullscreen()
 #endif
 
     // Actually enter/leave fullscreen
-    SDL_SetWindowFullscreen(m_Window, fullScreen ? m_FullScreenFlag : 0);
+    SDL_SetWindowFullscreen(m_Window, fullScreen ? fullScreenFlag : 0);
 
 #ifdef Q_OS_DARWIN
     // SDL on macOS has a bug that causes the window size to be reset to crazy
@@ -1810,11 +2140,11 @@ void Session::updateStatusOverlay()
     if (m_QuickHudVisible) {
         const char* clipboardState = m_ClipboardManager && !m_ClipboardPaused ? "ON" : "OFF";
         dynamicText = QStringLiteral(
-                    "SecondDesk HUD [Clipboard: %1 | Ext: %2 | Multi-Display: %3]\n"
+                    "Quick HUD [Clipboard: %1 | Ext: %2 | Multi-Display: %3]\n"
                     "[1] Mouse Mode  [2] Pause/Resume Clipboard  [3] Stats  [4] Fullscreen\n"
                     "[5] Minimize  [6] Disconnect  [Esc] Close")
                 .arg(clipboardState, m_ExtendedClipboardActive ? "ON" : "OFF",
-                     m_CombinedDisplayActive ? "ON" : "OFF").toUtf8();
+                     (m_CombinedDisplayActive || m_PerMonitorActive) ? "ON" : "OFF").toUtf8();
     }
     else if (m_Reconnecting) {
         const QString progress = QStringLiteral("(attempt %1/%2), press Esc to cancel")
@@ -1827,6 +2157,9 @@ void Session::updateStatusOverlay()
 
         // The overlay is drawn with video frames, which stop when we disconnect
         SDL_SetWindowTitle(m_Window, dynamicText.constData());
+    }
+    else if (!m_MonitorFailures.isEmpty()) {
+        dynamicText = m_MonitorFailures.join(QStringLiteral("\n")).toUtf8();
     }
 
     const char* text = nullptr;
@@ -1881,6 +2214,10 @@ static uint64_t getMonotonicMs()
 
 bool Session::pollReconnectCancelled()
 {
+    if (m_IsSecondary && productivity::isSecondaryStdinClosed()) {
+        m_UserRequestedQuit = true;
+    }
+
     SDL_PumpEvents();
 
     // Take only the events that can cancel. Window and controller events stay
@@ -1916,13 +2253,20 @@ bool Session::tryReconnect(int errorCode)
     m_InputHandler->releaseAllEmulatedMouseButtons();
 
     bool connected = false;
-    int delayMs;
-    while (!connected && !m_UserRequestedQuit &&
-           (delayMs = m_ReconnectPolicy.beginAttempt()) >= 0) {
+    bool firstAttempt = true;
+    const int staggerMs = m_IsSecondary ?
+        productivity::reconnectStaggerMs(m_MonitorIndex) : 0;
+    while (!connected && !m_UserRequestedQuit) {
+        const int delayMs = m_ReconnectPolicy.beginAttempt();
+        if (delayMs < 0) {
+            break;
+        }
+        const int waitMs = delayMs + (firstAttempt ? staggerMs : 0);
+        firstAttempt = false;
         QElapsedTimer delay;
         delay.start();
-        while (!pollReconnectCancelled() && delay.elapsed() < delayMs) {
-            const int remainingSeconds = (delayMs - static_cast<int>(delay.elapsed()) + 999) / 1000;
+        while (!pollReconnectCancelled() && delay.elapsed() < waitMs) {
+            const int remainingSeconds = (waitMs - static_cast<int>(delay.elapsed()) + 999) / 1000;
             if (m_ReconnectCountdownSeconds != remainingSeconds) {
                 m_ReconnectCountdownSeconds = remainingSeconds;
                 updateStatusOverlay();
@@ -1979,6 +2323,53 @@ bool Session::tryReconnect(int errorCode)
     return connected;
 }
 
+QVector<productivity::HostDisplay> Session::fetchDisplayList(NvHTTP& http, QString* error)
+{
+    for (int attempt = 0;; ++attempt) {
+        try {
+            QVector<productivity::HostDisplay> list = http.getDisplayList();
+            if (error != nullptr) {
+                error->clear();
+            }
+            return list;
+        }
+        catch (const GfeHttpResponseException& e) {
+            const int retryDelay = e.getStatusCode() == 503 ?
+                productivity::busyRetryDelayMs(attempt) : -1;
+            if (retryDelay >= 0 && !m_UserRequestedQuit.load()) {
+                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                            "Host display list is busy (503); retrying");
+                QThread::msleep(retryDelay);
+                continue;
+            }
+            if (error != nullptr) {
+                *error = e.toQString();
+            }
+            return {};
+        }
+        catch (const QtNetworkReplyException& e) {
+            const int retryDelay = e.getHttpStatusCode() == 503 ?
+                productivity::busyRetryDelayMs(attempt) : -1;
+            if (retryDelay >= 0 && !m_UserRequestedQuit.load()) {
+                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                            "Host display list is busy (503); retrying");
+                QThread::msleep(retryDelay);
+                continue;
+            }
+            if (error != nullptr) {
+                *error = e.toQString();
+            }
+            return {};
+        }
+        catch (const std::exception& e) {
+            if (error != nullptr) {
+                *error = QString::fromUtf8(e.what());
+            }
+            return {};
+        }
+    }
+}
+
 // Called in a non-main thread
 bool Session::startConnectionAsync(bool reconnecting)
 {
@@ -1988,9 +2379,11 @@ bool Session::startConnectionAsync(bool reconnecting)
                         "Reconnection failed: %s", qPrintable(text));
         }
         else {
-            emit displayLaunchError(text);
+            reportLaunchError(text);
         }
     };
+
+    const auto firstStreamWarning = m_LaunchWarnings.size();
 
     NvAddress activeAddress;
     uint16_t activeHttpsPort = 0;
@@ -2049,7 +2442,65 @@ bool Session::startConnectionAsync(bool reconnecting)
              currentGameId == 0 ||
              currentGameId == m_App.id);
 
+    const bool separateMode =
+        m_Preferences->displayMode == StreamingPreferences::DM_SEPARATE;
+    const bool displayRequested =
+        separateMode || !m_DisplayId.isEmpty() || m_IsSecondary;
+    bool sendDisplay = false;
+    if (separateMode) {
+        sendDisplay = !m_HostUnsupportedPerMonitor;
+    }
+    else if (!m_DisplayId.isEmpty()) {
+        sendDisplay = true;
+    }
+    if (m_IsSecondary && !m_HostUnsupportedPerMonitor) {
+        sendDisplay = true;
+    }
+
     QString rtspSessionUrl;
+    productivity::HostDisplayAssignment assignment;
+    auto startAppWithRetry = [&](NvHTTP& http, const QString& verb, bool sendDisplayNow,
+                                 productivity::HostDisplayAssignment* outAssignment) {
+        for (int attempt = 0;; ++attempt) {
+            try {
+                http.startApp(verb,
+                              isNvidiaServerSoftware,
+                              m_App.id, &m_StreamConfig,
+                              enableGameOptimizations,
+                              m_Preferences->playAudioOnHost && !m_IsSecondary,
+                              m_InputHandler->getAttachedGamepadMask(),
+                              !m_Preferences->multiController,
+                              rtspSessionUrl,
+                              m_DisplayId,
+                              sendDisplayNow,
+                              m_IsSecondary,
+                              outAssignment);
+                return;
+            }
+            catch (const GfeHttpResponseException& e) {
+                const int retryDelay = e.getStatusCode() == 503 ?
+                    productivity::busyRetryDelayMs(attempt) : -1;
+                if (retryDelay >= 0 && !m_UserRequestedQuit.load()) {
+                    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                                "Host launch is busy (503); retrying");
+                    QThread::msleep(retryDelay);
+                    continue;
+                }
+                throw;
+            }
+            catch (const QtNetworkReplyException& e) {
+                const int retryDelay = e.getHttpStatusCode() == 503 ?
+                    productivity::busyRetryDelayMs(attempt) : -1;
+                if (retryDelay >= 0 && !m_UserRequestedQuit.load()) {
+                    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                                "Host launch is busy (503); retrying");
+                    QThread::msleep(retryDelay);
+                    continue;
+                }
+                throw;
+            }
+        }
+    };
 
     try {
         NvHTTP http(activeAddress,
@@ -2067,20 +2518,64 @@ bool Session::startConnectionAsync(bool reconnecting)
                 return false;
             }
         }
-        http.startApp(currentGameId != 0 ? "resume" : "launch",
-                      isNvidiaServerSoftware,
-                      m_App.id, &m_StreamConfig,
-                      enableGameOptimizations,
-                      m_Preferences->playAudioOnHost,
-                      m_InputHandler->getAttachedGamepadMask(),
-                      !m_Preferences->multiController,
-                      rtspSessionUrl);
+        startAppWithRetry(http, currentGameId != 0 ? "resume" : "launch",
+                          sendDisplay, &assignment);
     } catch (const GfeHttpResponseException& e) {
         reportError(tr("Host returned error: %1").arg(e.toQString()));
         return false;
     } catch (const QtNetworkReplyException& e) {
         reportError(e.toQString());
         return false;
+    }
+
+    m_LaunchAssignment = assignment;
+    if (!assignment.present && displayRequested && !m_HostUnsupportedPerMonitor) {
+        // Element absent is the host-too-old signal. Use normal single-display
+        // behavior and never start children or use virtual-desktop coordinates.
+        m_HostUnsupportedPerMonitor = true;
+        m_DisplayId.clear();
+        clearPerMonitorPlan();
+        m_StreamConfig.width = m_Preferences->width;
+        m_StreamConfig.height = m_Preferences->height;
+        m_StreamConfig.bitrate = m_Preferences->bitrateKbps;
+        if (!m_IsSecondary) {
+            emitLaunchWarning(tr("This host is too old for per-monitor streaming; using normal single-display mode."));
+        }
+        else {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Host did not return ProductivityDisplay; using single-display mode");
+        }
+    }
+    else if (assignment.present) {
+        m_HostUnsupportedPerMonitor = false;
+        m_DisplayId = QString::fromStdString(assignment.id);
+        if (!m_HostDisplays.empty()) {
+            for (std::size_t i = 0; i < m_HostDisplays.size(); ++i) {
+                if (QString::fromStdString(m_HostDisplays[i].id) == m_DisplayId) {
+                    m_AssignedHostIndex = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (m_AssignedHostIndex >= 0 &&
+                static_cast<std::size_t>(m_AssignedHostIndex) < m_HostDisplays.size() &&
+                m_HostDisplays[static_cast<std::size_t>(m_AssignedHostIndex)].id ==
+                    assignment.id) {
+                productivity::HostDisplay& assigned =
+                    m_HostDisplays[static_cast<std::size_t>(m_AssignedHostIndex)];
+                assigned.id = assignment.id;
+                assigned.bounds = assignment.bounds;
+                assigned.hasGeometry = true;
+                if (assigned.name.empty()) {
+                    assigned.name = assignment.id;
+                }
+                m_DisplayMapping = productivity::mapDisplays(m_HostDisplays, m_LocalDisplays);
+                updateDisplayPlanFlags();
+            }
+        }
+        applyPinnedStreamBudget();
+    }
+    else if (separateMode) {
+        clearPerMonitorPlan();
     }
 
     QByteArray hostnameStr = activeAddress.address().toUtf8();
@@ -2172,9 +2667,73 @@ bool Session::startConnectionAsync(bool reconnecting)
         return false;
     }
 
+    // /displaylist is only available while this client owns a running
+    // stream, so fetch it after the primary connection is established.
+    if (!reconnecting && !m_HostUnsupportedPerMonitor && m_HostDisplays.empty() &&
+        (separateMode || !m_DisplayId.isEmpty() || m_IsSecondary)) {
+        QString listError;
+        QVector<productivity::HostDisplay> fetched;
+        try {
+            NvHTTP listHttp(activeAddress,
+                            activeHttpsPort,
+                            serverCert,
+                            !isNvidiaServerSoftware,
+                            nullptr,
+                            isCaTrusted);
+            fetched = fetchDisplayList(listHttp, &listError);
+        }
+        catch (const GfeHttpResponseException& e) {
+            listError = e.toQString();
+        }
+        catch (const QtNetworkReplyException& e) {
+            listError = e.toQString();
+        }
+        catch (const std::exception& e) {
+            listError = QString::fromUtf8(e.what());
+        }
+
+        if (!fetched.isEmpty()) {
+            m_HostDisplays.clear();
+            m_HostDisplays.reserve(static_cast<std::size_t>(fetched.size()));
+            for (const productivity::HostDisplay& display : fetched) {
+                m_HostDisplays.push_back(display);
+            }
+            if (m_LaunchAssignment.present) {
+                m_DisplayId = QString::fromStdString(m_LaunchAssignment.id);
+            }
+            chooseAssignedHostDisplay();
+            if (m_LaunchAssignment.present && m_AssignedHostIndex >= 0 &&
+                static_cast<std::size_t>(m_AssignedHostIndex) < m_HostDisplays.size() &&
+                m_HostDisplays[static_cast<std::size_t>(m_AssignedHostIndex)].id ==
+                    m_LaunchAssignment.id) {
+                productivity::HostDisplay& assigned =
+                    m_HostDisplays[static_cast<std::size_t>(m_AssignedHostIndex)];
+                assigned.id = m_LaunchAssignment.id;
+                assigned.bounds = m_LaunchAssignment.bounds;
+                assigned.hasGeometry = true;
+                if (assigned.name.empty()) {
+                    assigned.name = m_LaunchAssignment.id;
+                }
+            }
+            m_DisplayMapping = productivity::mapDisplays(m_HostDisplays, m_LocalDisplays);
+            m_DisplayListLoaded = true;
+            updateDisplayPlanFlags();
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Fetched %d host display(s); assigned index %d",
+                        static_cast<int>(m_HostDisplays.size()), m_AssignedHostIndex);
+        }
+        else {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Unable to fetch host display list: %s",
+                        listError.toUtf8().constData());
+            if (!m_IsSecondary && separateMode) {
+                emitLaunchWarning(tr("This host did not return a display list; streaming its primary display only."));
+            }
+        }
+    }
+
     // The Qt view already showed the validation warnings before Session::start().
-    const auto firstStreamWarning = m_LaunchWarnings.size();
-    if (m_Preferences->spanAllDisplays) {
+    if (!m_IsSecondary && m_Preferences->displayMode == StreamingPreferences::DM_COMBINED) {
         int combinedWidth, combinedHeight;
         if ((LiGetHostFeatureFlags() & LI_FF_COMBINED_DISPLAY_V1) &&
                 LiGetCurrentStreamDimensions(&combinedWidth, &combinedHeight)) {
@@ -2191,7 +2750,7 @@ bool Session::startConnectionAsync(bool reconnecting)
     }
 
 #ifdef Q_OS_WIN32
-    if (m_Preferences->shareClipboard) {
+    if (!m_IsSecondary && m_Preferences->shareClipboard) {
         if (LiIsClipboardNegotiated()) {
             const bool extendedFormats = LiIsClipboardExtendedFormatsNegotiated();
             std::lock_guard<std::mutex> lock(m_ClipboardMutex);
@@ -2222,6 +2781,11 @@ bool Session::startConnectionAsync(bool reconnecting)
             m_StreamStartWarning += '\n';
         }
         m_StreamStartWarning += warning;
+    }
+
+    if (m_IsSecondary) {
+        std::fputs("PRODUCTIVITY_READY\n", stdout);
+        std::fflush(stdout);
     }
 
     if (!reconnecting) {
@@ -2275,11 +2839,162 @@ void Session::start()
     // NB: m_InputHandler must be initialize before starting the connection.
     m_InputHandler = new SdlInputHandler(*m_Preferences, m_StreamConfig.width, m_StreamConfig.height);
 
+    if (m_IsSecondary) {
+        productivity::startSecondaryStdinWatcher();
+        productivity::setSecondaryStdinCloseHandler([this]() {
+            m_UserRequestedQuit.store(true, std::memory_order_relaxed);
+            SDL_Event quitEvent = {};
+            quitEvent.type = SDL_QUIT;
+            quitEvent.quit.timestamp = SDL_GetTicks();
+            SDL_PushEvent(&quitEvent);
+        });
+        if (m_UserRequestedQuit.load() || productivity::isSecondaryStdinClosed()) {
+            dispatchDeferredCleanup();
+            return;
+        }
+    }
+
     // Kick off the async connection thread then return to the caller to pump the event loop
     auto thread = new AsyncConnectionStartThread(this);
     QObject::connect(thread, &QThread::finished, this, &Session::exec);
     QObject::connect(thread, &QThread::finished, thread, &QThread::deleteLater);
     thread->start();
+}
+
+QStringList Session::buildChildBaseArguments()
+{
+    QStringList processArgs = QCoreApplication::arguments();
+    if (!processArgs.isEmpty()) {
+        processArgs.removeFirst();
+    }
+
+    bool hasStreamAction = false;
+    for (const QString& arg : std::as_const(processArgs)) {
+        if (arg.compare("stream", Qt::CaseInsensitive) == 0) {
+            hasStreamAction = true;
+            break;
+        }
+    }
+
+    QStringList args;
+    if (hasStreamAction) {
+        args = processArgs;
+        for (int i = 0; i < args.size();) {
+            const QString& arg = args.at(i);
+            if (arg == "--display" || arg == "--display-map") {
+                args.removeAt(i);
+                if (i < args.size()) {
+                    args.removeAt(i);
+                }
+            }
+            else if (arg == "--secondary" ||
+                     arg.startsWith("--display=") ||
+                     arg.startsWith("--display-map=")) {
+                args.removeAt(i);
+            }
+            else {
+                ++i;
+            }
+        }
+    }
+    else {
+        QString host;
+        {
+            QReadLocker lock(&m_Computer->lock);
+            if (!m_Computer->activeAddress.isNull()) {
+                host = m_Computer->activeAddress.toString();
+            }
+            if (host.isEmpty()) {
+                host = m_Computer->uuid;
+            }
+            if (host.isEmpty()) {
+                host = m_Computer->name;
+            }
+        }
+        args << "stream" << host << m_App.name;
+    }
+    return args;
+}
+
+void Session::startMonitorProcesses()
+{
+    if (m_ChildrenStarted) {
+        return;
+    }
+    m_ChildrenStarted = true;
+    if (m_IsSecondary ||
+        m_Preferences->displayMode != StreamingPreferences::DM_SEPARATE ||
+        !m_LaunchAssignment.present ||
+        m_HostDisplays.empty() || !m_DisplayListLoaded) {
+        return;
+    }
+
+    const QString displayMap = QString::fromStdString(
+        productivity::serializeDisplayMap(m_HostDisplays, m_LocalDisplays, m_DisplayMapping));
+    QVector<MonitorChildSpec> children;
+    int childIndex = 1;
+    for (std::size_t i = 0; i < m_HostDisplays.size(); ++i) {
+        if (static_cast<int>(i) == m_AssignedHostIndex) {
+            continue;
+        }
+        const productivity::HostDisplay& host = m_HostDisplays[i];
+        MonitorChildSpec spec;
+        spec.displayId = QString::fromStdString(host.id);
+        spec.displayName = QString::fromStdString(host.name.empty() ? host.id : host.name);
+        spec.childIndex = childIndex++;
+        spec.extraArgs << "--display" << spec.displayId
+                       << "--display-map" << displayMap
+                       << "--secondary";
+        children.append(spec);
+    }
+    if (children.isEmpty()) {
+        return;
+    }
+
+    m_MonitorProcesses = std::make_unique<MonitorProcesses>();
+    m_MonitorProcesses->start(QCoreApplication::applicationFilePath(),
+                              buildChildBaseArguments(),
+                              children,
+                              [](const QString& displayId,
+                                 const QString& displayName,
+                                 const QString& reason) {
+        auto* payload = new MonitorFailurePayload{displayId, displayName, reason};
+        SDL_Event event = {};
+        event.type = SDL_USEREVENT;
+        event.user.code = SDL_CODE_MONITOR_FAILED;
+        event.user.data1 = payload;
+        SDL_PushEvent(&event);
+    },
+                              [](bool quitAndExit) {
+        auto* payload = new ChildQuitPayload{quitAndExit};
+        SDL_Event event = {};
+        event.type = SDL_USEREVENT;
+        event.user.code = SDL_CODE_CHILD_QUIT;
+        event.user.data1 = payload;
+        SDL_PushEvent(&event);
+    });
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Starting %d monitor child process(es)", static_cast<int>(children.size()));
+}
+
+void Session::stopMonitorProcesses()
+{
+    if (m_MonitorProcesses) {
+        m_MonitorProcesses->stop();
+        m_MonitorProcesses.reset();
+    }
+}
+
+void Session::handleMonitorFailure(const QString& displayId,
+                                   const QString& displayName,
+                                   const QString& reason)
+{
+    const QString label = displayName.isEmpty() ? displayId : displayName;
+    SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                 "Monitor %s failed: %s",
+                 label.toUtf8().constData(), reason.toUtf8().constData());
+    m_MonitorFailures.append(tr("Monitor %1 failed: %2").arg(label, reason));
+    updateStatusOverlay();
 }
 
 void Session::interrupt()
@@ -2301,6 +3016,11 @@ void Session::dispatchDeferredCleanup()
     // Stop clipboard production before common-c begins its teardown. Callbacks
     // arriving afterwards are discarded by clClipboardReceived().
     stopClipboardManager();
+
+    // Ending the primary session ends every secondary monitor process. The
+    // stdin close also handles the case where this process is killed.
+    productivity::setSecondaryStdinCloseHandler(nullptr);
+    stopMonitorProcesses();
 
     // Interrupt the connection immediately so moonlight-common-c does not
     // spawn new termination callbacks before LiStopConnection() runs.
@@ -2344,6 +3064,13 @@ void Session::dispatchDeferredCleanup()
 
 void Session::exec()
 {
+    // A secondary child exits as soon as the primary closes its stdin pipe.
+    if (m_IsSecondary &&
+        (m_UserRequestedQuit.load() || productivity::isSecondaryStdinClosed())) {
+        dispatchDeferredCleanup();
+        return;
+    }
+
     // If the connection failed, clean up and abort the connection.
     if (!m_AsyncConnectionSuccess) {
         dispatchDeferredCleanup();
@@ -2356,6 +3083,12 @@ void Session::exec()
     QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     QCoreApplication::sendPostedEvents();
     m_ReconnectPolicy.onConnected(getMonotonicMs());
+
+    if (m_LaunchAssignment.present ||
+        (!m_HostDisplays.empty() && !m_LocalDisplays.empty())) {
+        m_InputHandler->setProductivityDisplayMap(m_HostDisplays, m_LocalDisplays,
+                                                  m_DisplayMapping, m_LaunchAssignment);
+    }
 
     int x, y, width, height;
     if (m_CombinedDisplayActive) {
@@ -2379,7 +3112,7 @@ void Session::exec()
             }
         }
         if (!haveBounds || desktopUnion.w <= 0 || desktopUnion.h <= 0) {
-            emit displayLaunchError(tr("Unable to determine local display bounds; combined-display streaming cannot start."));
+            reportLaunchError(tr("Unable to determine local display bounds; combined-display streaming cannot start."));
             dispatchDeferredCleanup();
             return;
         }
@@ -2388,10 +3121,46 @@ void Session::exec()
         width = desktopUnion.w;
         height = desktopUnion.h;
     }
+    else if (m_PerMonitorActive && !m_LocalDisplays.empty()) {
+        int localIndex = -1;
+        if (m_AssignedHostIndex >= 0 &&
+            static_cast<std::size_t>(m_AssignedHostIndex) < m_DisplayMapping.hostToLocal.size()) {
+            localIndex = m_DisplayMapping.hostToLocal[static_cast<std::size_t>(m_AssignedHostIndex)];
+        }
+        if (localIndex < 0 || static_cast<std::size_t>(localIndex) >= m_LocalDisplays.size()) {
+            m_ExtraMovableWindow = true;
+            localIndex = productivity::primaryLocalIndex(m_LocalDisplays);
+        }
+        if (localIndex >= 0 && static_cast<std::size_t>(localIndex) < m_LocalDisplays.size()) {
+            const int sdlDisplay = m_LocalDisplays[static_cast<std::size_t>(localIndex)].index;
+            getWindowDimensionsForDisplay(sdlDisplay, m_StreamConfig.width,
+                                          m_StreamConfig.height, false, x, y, width, height);
+            if (m_ExtraMovableWindow) {
+                SDL_Rect usable;
+                if (SDL_GetDisplayUsableBounds(sdlDisplay, &usable) == 0) {
+                    x = usable.x + std::max(0, (usable.w - width) / 2);
+                    y = usable.y + std::max(0, (usable.h - height) / 2);
+                }
+            }
+        }
+        else {
+            getWindowDimensions(m_StreamConfig.width, m_StreamConfig.height,
+                                false, x, y, width, height);
+        }
+    }
     else {
         getWindowDimensions(m_StreamConfig.width, m_StreamConfig.height, false, x, y, width, height);
     }
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Initial window dimensions: %dx%d", width, height);
+
+    const bool separateFullscreen =
+        m_Preferences->displayMode == StreamingPreferences::DM_SEPARATE &&
+        m_LaunchAssignment.present && !m_ExtraMovableWindow;
+    const bool startFullScreen = separateFullscreen ||
+                                 (m_IsFullScreen && !m_CombinedDisplayActive &&
+                                  !m_ExtraMovableWindow);
+    const Uint32 fullScreenFlag =
+        separateFullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : m_FullScreenFlag;
 
 #ifdef STEAM_LINK
     // We need a little delay before creating the window or we will trigger some kind
@@ -2422,7 +3191,7 @@ void Session::exec()
 
     // If we're starting in windowed mode and the Moonlight GUI is maximized or
     // minimized, match that with the streaming window.
-    if (!m_IsFullScreen && m_QtWindow != nullptr && !m_CombinedDisplayActive) {
+    if (!startFullScreen && m_QtWindow != nullptr && !m_CombinedDisplayActive) {
 #if QT_VERSION >= QT_VERSION_CHECK(5, 10, 0)
         // Qt 5.10+ can propagate multiple states together
         if (m_QtWindow->windowStates() & Qt::WindowMaximized) {
@@ -2513,13 +3282,14 @@ void Session::exec()
 #endif
 
     // Exclusive single-monitor modes are incompatible with a continuous combined desktop.
-    if (!m_CombinedDisplayActive) {
+    if (!m_CombinedDisplayActive && !separateFullscreen) {
         updateOptimalWindowDisplayMode();
     }
 
-    // Enter full screen if requested. Combined mode already covers all local displays.
-    if (m_IsFullScreen && !m_CombinedDisplayActive) {
-        SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
+    // Enter full screen if requested. Combined mode already covers all local displays,
+    // and extra host monitors always open as normal movable windows.
+    if (startFullScreen) {
+        SDL_SetWindowFullscreen(m_Window, fullScreenFlag);
     }
 
     bool needsFirstEnterCapture = false;
@@ -2529,7 +3299,7 @@ void Session::exec()
     // We still capture in windowed absolute mode because it doesn't
     // constrain the motion of the cursor. This allows the user to
     // easily reposition or resize the window.
-    if ((m_IsFullScreen || m_CombinedDisplayActive) || m_Preferences->absoluteMouseMode) {
+    if ((startFullScreen || m_CombinedDisplayActive) || m_Preferences->absoluteMouseMode) {
         // HACK: For Wayland, we wait until we get the first SDL_WINDOWEVENT_ENTER
         // event where it seems to work consistently on GNOME. For other platforms,
         // especially where SDL may call SDL_RecreateWindow(), we must only capture
@@ -2573,6 +3343,11 @@ void Session::exec()
 
     // Switch to async logging mode when we enter the SDL loop
     StreamUtils::enterAsyncLoggingMode();
+
+    if (!m_IsSecondary &&
+        m_Preferences->displayMode == StreamingPreferences::DM_SEPARATE) {
+        startMonitorProcesses();
+    }
 
     QElapsedTimer streamWarningTimer;
     QElapsedTimer dropStatusTimer;
@@ -2694,6 +3469,24 @@ void Session::exec()
                 m_ConnectionPoor = reinterpret_cast<intptr_t>(event.user.data1) == CONN_STATUS_POOR;
                 updateStatusOverlay();
                 break;
+            case SDL_CODE_MONITOR_FAILED:
+            {
+                auto* failure = static_cast<MonitorFailurePayload*>(event.user.data1);
+                if (failure != nullptr) {
+                    handleMonitorFailure(failure->displayId, failure->displayName,
+                                         failure->reason);
+                    delete failure;
+                }
+                break;
+            }
+            case SDL_CODE_CHILD_QUIT:
+            {
+                auto* quit = static_cast<ChildQuitPayload*>(event.user.data1);
+                const bool quitAndExit = quit != nullptr && quit->quitAndExit;
+                delete quit;
+                handleChildQuit(quitAndExit);
+                break;
+            }
             case SDL_CODE_FRAME_READY:
                 if (m_VideoDecoder != nullptr) {
                     m_VideoDecoder->renderFrameOnMainThread();
@@ -2845,7 +3638,7 @@ void Session::exec()
                     // NB: Avoid a useless modeset by only doing this if it changed.
                     if (newDisplayIndex != currentDisplayIndex) {
                         currentDisplayIndex = newDisplayIndex;
-                        if (!m_CombinedDisplayActive) {
+                        if (!m_CombinedDisplayActive && !separateFullscreen) {
                             updateOptimalWindowDisplayMode();
                         }
                     }
@@ -2887,7 +3680,7 @@ void Session::exec()
             // NB: Avoid a useless modeset by only doing this if it changed.
             if (currentDisplayIndex != SDL_GetWindowDisplayIndex(m_Window)) {
                 currentDisplayIndex = SDL_GetWindowDisplayIndex(m_Window);
-                if (!m_CombinedDisplayActive) {
+                if (!m_CombinedDisplayActive && !separateFullscreen) {
                     updateOptimalWindowDisplayMode();
                 }
             }
@@ -2924,7 +3717,7 @@ void Session::exec()
                     SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                                  "Failed to recreate decoder after reset");
                     m_UnexpectedTermination = true;
-                    emit displayLaunchError(tr("Unable to initialize video decoder. Please check your streaming settings and try again."));
+                    reportLaunchError(tr("Unable to initialize video decoder. Please check your streaming settings and try again."));
                     goto DispatchDeferredCleanup;
                 }
 
@@ -3045,7 +3838,8 @@ DispatchDeferredCleanup:
     // routinely maximize the streaming window simply to view the stream
     // in a larger window, but they don't necessarily want the UI in such
     // a large window.
-    if (!m_IsFullScreen && m_QtWindow != nullptr && m_Window != nullptr) {
+    if (!m_IsSecondary && !m_IsFullScreen && !separateFullscreen &&
+        m_QtWindow != nullptr && m_Window != nullptr) {
 #if QT_VERSION >= QT_VERSION_CHECK(5, 10, 0)
         if (SDL_GetWindowFlags(m_Window) & SDL_WINDOW_MINIMIZED) {
             m_QtWindow->setWindowStates(m_QtWindow->windowStates() | Qt::WindowMinimized);

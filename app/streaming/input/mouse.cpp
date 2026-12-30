@@ -57,6 +57,13 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
         // Not capturing
         return;
     }
+
+    const bool pinnedAbsolute = m_HasDisplayAssignment && m_AbsoluteMouseMode;
+    if (pinnedAbsolute && m_WindowOwnsDrag &&
+        event->state == SDL_PRESSED) {
+        // The window that got the first button press keeps the mouse even
+        // after the cursor leaves its video region.
+    }
     else if (m_AbsoluteMouseMode && !isMouseInVideoRegion(event->x, event->y) && event->state == SDL_PRESSED) {
         // Ignore button presses outside the video region, but allow button releases
         return;
@@ -91,6 +98,35 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
             button = BUTTON_LEFT;
         else if (button == BUTTON_LEFT)
             button = BUTTON_RIGHT;
+    }
+
+    if (pinnedAbsolute) {
+        const Uint32 buttonBit = 1u << (static_cast<unsigned int>(event->button) & 31u);
+        if (event->state == SDL_PRESSED) {
+            m_ForwardedMouseButtons |= buttonBit;
+            m_WindowOwnsDrag = true;
+            SDL_CaptureMouse(SDL_TRUE);
+        }
+        else {
+            if ((m_ForwardedMouseButtons & buttonBit) == 0) {
+                // Released in a window that did not receive the press.
+                return;
+            }
+            m_ForwardedMouseButtons &= ~buttonBit;
+        }
+
+        LiSendMouseButtonEvent(event->state == SDL_PRESSED ?
+                                   BUTTON_ACTION_PRESS :
+                                   BUTTON_ACTION_RELEASE,
+                               button);
+
+        if (event->state == SDL_RELEASED && m_ForwardedMouseButtons == 0) {
+            m_WindowOwnsDrag = false;
+            m_PendingMouseButtonsAllUpOnVideoRegionLeave = false;
+            SDL_CaptureMouse(SDL_FALSE);
+            releasePendingMouseCapture();
+        }
+        return;
     }
 
     LiSendMouseButtonEvent(event->state == SDL_PRESSED ?
@@ -134,7 +170,81 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
     // We should not reference the original event anymore
     event = nullptr;
 
-    if (m_AbsoluteMouseMode) {
+    if (m_AbsoluteMouseMode && m_HasDisplayAssignment) {
+        int globalX = 0;
+        int globalY = 0;
+        const Uint32 globalButtons = SDL_GetGlobalMouseState(&globalX, &globalY);
+
+        if (globalButtons != 0 && !m_WindowOwnsDrag) {
+            // Another monitor window got the button press and keeps the drag.
+            return;
+        }
+
+        int windowWidth, windowHeight;
+        SDL_GetWindowSize(m_Window, &windowWidth, &windowHeight);
+        int windowX = 0, windowY = 0;
+        SDL_GetWindowPosition(m_Window, &windowX, &windowY);
+        const bool mouseInVideoRegion =
+            isMouseInVideoRegion(globalX - windowX, globalY - windowY,
+                                 windowWidth, windowHeight);
+        const bool ownsDrag = m_WindowOwnsDrag;
+
+        productivity::CursorPosition cursor;
+        if (m_HasDisplayMap) {
+            cursor = productivity::localCursorToHostCursor(
+                globalX, globalY, m_HostDisplays, m_LocalDisplays, m_DisplayMapping,
+                nullptr, &m_DisplayAssignment.desktop);
+        }
+        else {
+            // /displaylist failed after this pinned launch. Use this
+            // session's assigned rectangle and the desktop reference.
+            SDL_Rect localBounds = {};
+            bool haveLocalBounds = false;
+            int windowDisplay = SDL_GetWindowDisplayIndex(m_Window);
+            if (windowDisplay >= 0 &&
+                SDL_GetDisplayBounds(windowDisplay, &localBounds) == 0) {
+                haveLocalBounds = true;
+            }
+            for (int i = 0; i < SDL_GetNumVideoDisplays(); ++i) {
+                SDL_Rect bounds;
+                if (SDL_GetDisplayBounds(i, &bounds) == 0 &&
+                    bounds.x <= globalX && globalX < bounds.x + bounds.w &&
+                    bounds.y <= globalY && globalY < bounds.y + bounds.h) {
+                    localBounds = bounds;
+                    haveLocalBounds = true;
+                    break;
+                }
+            }
+            if (haveLocalBounds) {
+                const productivity::Rect localRect = {
+                    localBounds.x, localBounds.y, localBounds.w, localBounds.h
+                };
+                cursor = productivity::localCursorToVirtualDesktop(
+                    globalX, globalY, localRect, m_DisplayAssignment);
+            }
+        }
+        if (cursor.valid &&
+            (ownsDrag || mouseInVideoRegion || m_MouseWasInVideoRegion ||
+             m_PendingMouseButtonsAllUpOnVideoRegionLeave)) {
+            LiSendMousePositionEvent(static_cast<short>(cursor.x),
+                                     static_cast<short>(cursor.y),
+                                     static_cast<short>(cursor.referenceWidth),
+                                     static_cast<short>(cursor.referenceHeight));
+        }
+
+        if (globalButtons == 0) {
+            releasePendingMouseCapture();
+        }
+
+        if (mouseInVideoRegion ^ m_MouseWasInVideoRegion) {
+            SDL_ShowCursor((mouseInVideoRegion && m_MouseCursorCapturedVisibilityState == SDL_DISABLE) ? SDL_DISABLE : SDL_ENABLE);
+            if (!mouseInVideoRegion && globalButtons != 0) {
+                m_PendingMouseButtonsAllUpOnVideoRegionLeave = true;
+            }
+        }
+        m_MouseWasInVideoRegion = mouseInVideoRegion;
+    }
+    else if (m_AbsoluteMouseMode) {
         int windowWidth, windowHeight;
         SDL_GetWindowSize(m_Window, &windowWidth, &windowHeight);
 

@@ -230,7 +230,7 @@ Uint32 SdlInputHandler::mouseEmulationTimerCallback(Uint32 interval, void *param
 
 void SdlInputHandler::handleMouseEmulationTick(int slot)
 {
-    if (slot < 0 || slot >= MAX_GAMEPADS) {
+    if (m_Secondary || slot < 0 || slot >= MAX_GAMEPADS) {
         return;
     }
 
@@ -292,6 +292,9 @@ static void updateTriggerAxis(unsigned char& value, unsigned char newValue, bool
 
 void SdlInputHandler::handleControllerAxisEvent(SDL_ControllerAxisEvent* event)
 {
+    if (m_Secondary) {
+        return;
+    }
     SDL_JoystickID gameControllerId = event->which;
     GamepadState* state = findStateForGamepad(gameControllerId);
     if (state == NULL) {
@@ -359,6 +362,9 @@ void SdlInputHandler::handleControllerAxisEvent(SDL_ControllerAxisEvent* event)
 
 void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* event)
 {
+    if (m_Secondary) {
+        return;
+    }
     if (event->button >= SDL_arraysize(k_ButtonMap)) {
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                     "No mapping for gamepad button: %u",
@@ -492,6 +498,9 @@ void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* eve
 
 void SdlInputHandler::handleControllerSensorEvent(SDL_ControllerSensorEvent* event)
 {
+    if (m_Secondary) {
+        return;
+    }
     GamepadState* state = findStateForGamepad(event->which);
     if (state == NULL) {
         return;
@@ -527,6 +536,9 @@ void SdlInputHandler::handleControllerSensorEvent(SDL_ControllerSensorEvent* eve
 
 void SdlInputHandler::handleControllerTouchpadEvent(SDL_ControllerTouchpadEvent* event)
 {
+    if (m_Secondary) {
+        return;
+    }
     GamepadState* state = findStateForGamepad(event->which);
     if (state == NULL) {
         return;
@@ -558,6 +570,9 @@ void SdlInputHandler::handleControllerTouchpadEvent(SDL_ControllerTouchpadEvent*
 
 void SdlInputHandler::handleJoystickBatteryEvent(SDL_JoyBatteryEvent* event)
 {
+    if (m_Secondary) {
+        return;
+    }
     GamepadState* state = findStateForGamepad(event->which);
     if (state == NULL) {
         return;
@@ -605,6 +620,9 @@ void SdlInputHandler::reconcileGamepadMask()
 
 void SdlInputHandler::handleControllerDeviceAdded(SDL_ControllerDeviceEvent* event)
 {
+    if (m_Secondary) {
+        return;
+    }
     GamepadState* state;
     int i;
     const char* name;
@@ -873,6 +891,9 @@ void SdlInputHandler::handleControllerDeviceAdded(SDL_ControllerDeviceEvent* eve
 
 void SdlInputHandler::handleControllerDeviceRemoved(SDL_ControllerDeviceEvent* event)
 {
+    if (m_Secondary) {
+        return;
+    }
     GamepadState* state = findStateForGamepad(event->which);
     if (state != NULL) {
         if (state->mouseEmulationTimer != 0) {
@@ -913,6 +934,9 @@ void SdlInputHandler::handleControllerDeviceRemoved(SDL_ControllerDeviceEvent* e
 
 void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* event)
 {
+    if (m_Secondary) {
+        return;
+    }
     if (event->type == SDL_CONTROLLERDEVICEADDED) {
         handleControllerDeviceAdded(event);
     }
@@ -925,6 +949,9 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
 
 void SdlInputHandler::handleJoystickArrivalEvent(SDL_JoyDeviceEvent* event)
 {
+    if (m_Secondary) {
+        return;
+    }
     SDL_assert(event->type == SDL_JOYDEVICEADDED);
 
     if (!SDL_IsGameController(event->which)) {
@@ -1198,6 +1225,10 @@ int SdlInputHandler::getAttachedGamepadMask()
 {
     int count;
     int mask;
+
+    if (m_Secondary) {
+        return 0;
+    }
 
     if (!m_MultiController) {
         // Player 1 is always present in non-MC mode

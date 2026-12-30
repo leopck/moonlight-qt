@@ -2,11 +2,15 @@
 
 #include "settings/streamingpreferences.h"
 #include "backend/computermanager.h"
+#include "streaming/displaymap.h"
 
 #include "SDL_compat.h"
 
 #include <QSet>
 #include <QStringList>
+
+#include <cstdint>
+#include <vector>
 
 struct GamepadState {
     SDL_GameController* controller;
@@ -148,6 +152,11 @@ public:
 
     void setCombinedDisplayMode(bool active, int streamWidth, int streamHeight);
 
+    void setProductivityDisplayMap(std::vector<productivity::HostDisplay> hosts,
+                                   std::vector<productivity::LocalDisplay> locals,
+                                   productivity::DisplayMapping mapping,
+                                   productivity::HostDisplayAssignment assignment);
+
     void handleKeyEvent(SDL_KeyboardEvent* event);
 
     void handleMouseButtonEvent(SDL_MouseButtonEvent* event);
@@ -279,8 +288,6 @@ private:
 
     void performSpecialKeyCombo(KeyCombo combo);
 
-    bool matchesHotkeyModifiers(SDL_Keymod modifiers) const;
-
     static
     bool isTouchFingerLost(SDL_TouchID touchId, SDL_FingerID fingerId);
 
@@ -315,16 +322,25 @@ private:
     bool m_OverrodeIgnoreDevicesExcept;
     QStringList m_IgnoreDeviceGuids;
     StreamingPreferences::CaptureSysKeysMode m_CaptureSystemKeysMode;
-    StreamingPreferences::HotkeyModifiers m_HotkeyModifiers;
-    bool m_EnableSingleKeyHud;
     int m_MouseCursorCapturedVisibilityState;
 
     struct {
         KeyCombo keyCombo;
         SDL_Keycode keyCode;
         SDL_Scancode scanCode;
+        std::uint8_t modifiers;
         bool enabled;
     } m_SpecialKeyCombos[KeyComboMax];
+
+    bool m_Secondary;
+    bool m_HasDisplayMap;
+    bool m_HasDisplayAssignment;
+    std::vector<productivity::HostDisplay> m_HostDisplays;
+    std::vector<productivity::LocalDisplay> m_LocalDisplays;
+    productivity::DisplayMapping m_DisplayMapping;
+    productivity::HostDisplayAssignment m_DisplayAssignment;
+    bool m_WindowOwnsDrag;
+    Uint32 m_ForwardedMouseButtons;
 
     int m_StreamWidth;
     int m_StreamHeight;

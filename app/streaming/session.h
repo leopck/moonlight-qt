@@ -3,10 +3,13 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include <QByteArray>
 #include <QSemaphore>
 #include <QQuickWindow>
+#include <QStringList>
+#include <QVector>
 
 #include <Limelight.h>
 #include <opus_multistream.h>
@@ -18,7 +21,11 @@
 #include "video/overlaymanager.h"
 
 #include "clipboardmanager.h"
+#include "displaymap.h"
 #include "reconnectpolicy.h"
+
+class MonitorProcesses;
+class NvHTTP;
 
 class Session : public QObject
 {
@@ -98,6 +105,33 @@ private:
 
     void emitLaunchWarning(QString text);
 
+    void reportLaunchError(const QString& text);
+
+    void loadLocalDisplays();
+
+    void chooseAssignedHostDisplay();
+
+    void updateDisplayPlanFlags();
+
+    void clearPerMonitorPlan();
+
+    void applyMappedStreamBudget();
+
+    void applyPinnedStreamBudget();
+
+    QVector<productivity::HostDisplay> fetchDisplayList(NvHTTP& http, QString* error);
+
+    void startMonitorProcesses();
+
+    void stopMonitorProcesses();
+
+    QStringList buildChildBaseArguments();
+
+    void handleMonitorFailure(const QString& displayId, const QString& displayName,
+                              const QString& reason);
+
+    void handleChildQuit(bool quitAndExit);
+
     IAudioRenderer* createAudioRenderer(const POPUS_MULTISTREAM_CONFIGURATION opusConfig);
 
     bool initializeAudioRenderer();
@@ -109,6 +143,11 @@ private:
     void getWindowDimensions(int desiredWidth, int desiredHeight, bool onlyPixelPerfect,
                              int& x, int& y,
                              int& width, int& height);
+
+    void getWindowDimensionsForDisplay(int displayIndex,
+                                       int desiredWidth, int desiredHeight, bool onlyPixelPerfect,
+                                       int& x, int& y,
+                                       int& width, int& height);
 
     void toggleFullscreen();
 
@@ -210,6 +249,22 @@ private:
     int m_FlushingWindowEventsRef;
     QStringList m_LaunchWarnings;
     bool m_ShouldExit;
+
+    bool m_IsSecondary = false;
+    bool m_DisplayListLoaded = false;
+    bool m_ChildrenStarted = false;
+    bool m_PerMonitorActive = false;
+    bool m_ExtraMovableWindow = false;
+    bool m_HostUnsupportedPerMonitor = false;
+    int m_AssignedHostIndex = -1;
+    int m_MonitorIndex = 0;
+    QString m_DisplayId;
+    std::vector<productivity::HostDisplay> m_HostDisplays;
+    std::vector<productivity::LocalDisplay> m_LocalDisplays;
+    productivity::DisplayMapping m_DisplayMapping;
+    productivity::HostDisplayAssignment m_LaunchAssignment;
+    std::unique_ptr<MonitorProcesses> m_MonitorProcesses;
+    QStringList m_MonitorFailures;
 
     bool m_QuickHudVisible = false;
     bool m_ExtendedClipboardActive = false;

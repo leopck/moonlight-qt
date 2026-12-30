@@ -53,14 +53,28 @@
 #define SER_LANGUAGE "language"
 #define SER_RENDERER "renderer"
 #define SER_SPANALLDISPLAYS "spanalldisplays"
+#define SER_DISPLAYMODE "displaymode"
 #define SER_SHARECLIPBOARD "shareclipboard"
 #define SER_HOTKEYMODIFIERS "hotkeymodifiers"
-#define SER_ENABLESINGLEKEYHUD "enablesinglekeyhud"
 #define SER_AUTORECONNECT "autoreconnect"
 
 #define CURRENT_DEFAULT_VER 2
 
 static StreamingPreferences* s_GlobalPrefs;
+
+static QString fromStringView(std::string_view text)
+{
+    return QString::fromUtf8(text.data(), static_cast<int>(text.size()));
+}
+
+static_assert(static_cast<int>(StreamingPreferences::HM_CTRL_ALT_SHIFT) == 0,
+              "legacy hotkey modifier values must stay stable");
+static_assert(static_cast<int>(StreamingPreferences::HM_CTRL_ALT) == 1,
+              "legacy hotkey modifier values must stay stable");
+static_assert(static_cast<int>(StreamingPreferences::HM_ALT_SHIFT) == 2,
+              "legacy hotkey modifier values must stay stable");
+static_assert(static_cast<int>(StreamingPreferences::HM_CTRL_SHIFT) == 3,
+              "legacy hotkey modifier values must stay stable");
 
 Q_GLOBAL_STATIC(QReadWriteLock, s_GlobalPrefsLock)
 
@@ -142,11 +156,60 @@ void StreamingPreferences::reload()
     quitAppAfter = settings.value(SER_QUITAPPAFTER, false).toBool();
     absoluteMouseMode = settings.value(SER_ABSMOUSEMODE, false).toBool();
     absoluteTouchMode = settings.value(SER_ABSTOUCHMODE, true).toBool();
-    spanAllDisplays = settings.value(SER_SPANALLDISPLAYS, false).toBool();
+    if (settings.contains(SER_DISPLAYMODE)) {
+        displayMode = static_cast<DisplayMode>(settings.value(SER_DISPLAYMODE,
+                                                              static_cast<int>(DisplayMode::DM_ONE)).toInt());
+        if (displayMode != DM_ONE && displayMode != DM_COMBINED && displayMode != DM_SEPARATE) {
+            displayMode = DM_ONE;
+        }
+    }
+    else {
+        // Migrate the old span-all-displays checkbox.
+        displayMode = settings.value(SER_SPANALLDISPLAYS, false).toBool() ?
+                      DisplayMode::DM_COMBINED : DisplayMode::DM_ONE;
+    }
     shareClipboard = settings.value(SER_SHARECLIPBOARD, false).toBool();
-    hotkeyModifiers = static_cast<HotkeyModifiers>(settings.value(SER_HOTKEYMODIFIERS,
-                                                    static_cast<int>(HotkeyModifiers::HM_CTRL_ALT_SHIFT)).toInt());
-    enableSingleKeyHud = settings.value(SER_ENABLESINGLEKEYHUD, true).toBool();
+    {
+        const int legacyModifiers = settings.value(SER_HOTKEYMODIFIERS,
+                                                   static_cast<int>(HotkeyModifiers::HM_CTRL_ALT_SHIFT)).toInt();
+        productivity::HotkeySet loaded = productivity::legacyHotkeys(legacyModifiers);
+        for (int i = 0; i < productivity::kHotkeyActionCount; ++i) {
+            const productivity::HotkeyAction action = static_cast<productivity::HotkeyAction>(i);
+            const QString key = QStringLiteral("hotkey_%1")
+                    .arg(fromStringView(productivity::hotkeyActionKey(action)));
+            if (!settings.contains(key)) {
+                continue;
+            }
+            const QString raw = settings.value(key).toString().trimmed();
+            if (raw.isEmpty()) {
+                loaded[static_cast<std::size_t>(i)] = productivity::HotkeyChord{};
+                continue;
+            }
+            productivity::HotkeyChord chord;
+            std::string parseError;
+            if (productivity::parseHotkeyChord(raw.toStdString(), chord, &parseError)) {
+                loaded[static_cast<std::size_t>(i)] = chord;
+            }
+            else {
+                qWarning() << "Ignoring invalid saved hotkey" << key << ":"
+                           << QString::fromStdString(parseError);
+                loaded[static_cast<std::size_t>(i)] = productivity::HotkeyChord{};
+            }
+        }
+        // Keep the first action when a saved file has duplicate chords.
+        for (int i = 0; i < productivity::kHotkeyActionCount; ++i) {
+            const productivity::HotkeyAction action = static_cast<productivity::HotkeyAction>(i);
+            const productivity::HotkeyChord& chord = loaded[static_cast<std::size_t>(i)];
+            const auto duplicate = productivity::findDuplicateAction(loaded, chord, i);
+            if (duplicate.has_value() && static_cast<int>(*duplicate) < i) {
+                qWarning() << "Ignoring duplicate saved hotkey for"
+                           << fromStringView(productivity::hotkeyActionKey(action));
+                loaded[static_cast<std::size_t>(i)] = productivity::HotkeyChord{};
+            }
+        }
+        m_HotkeyChords = loaded;
+        m_HasCliHotkeyOverrides = false;
+    }
     autoReconnect = settings.value(SER_AUTORECONNECT, true).toBool();
     framePacing = settings.value(SER_FRAMEPACING, false).toBool();
     connectionWarnings = settings.value(SER_CONNWARNINGS, true).toBool();
@@ -373,11 +436,83 @@ void StreamingPreferences::save()
     settings.setValue(SER_SWAPFACEBUTTONS, swapFaceButtons);
     settings.setValue(SER_CAPTURESYSKEYS, captureSysKeysMode);
     settings.setValue(SER_KEEPAWAKE, keepAwake);
-    settings.setValue(SER_SPANALLDISPLAYS, spanAllDisplays);
+    settings.setValue(SER_DISPLAYMODE, static_cast<int>(displayMode));
     settings.setValue(SER_SHARECLIPBOARD, shareClipboard);
-    settings.setValue(SER_HOTKEYMODIFIERS, static_cast<int>(hotkeyModifiers));
-    settings.setValue(SER_ENABLESINGLEKEYHUD, enableSingleKeyHud);
+    for (int i = 0; i < productivity::kHotkeyActionCount; ++i) {
+        const productivity::HotkeyAction action = static_cast<productivity::HotkeyAction>(i);
+        const QString key = QStringLiteral("hotkey_%1")
+                .arg(fromStringView(productivity::hotkeyActionKey(action)));
+        settings.setValue(key,
+                          QString::fromStdString(productivity::formatHotkeyChord(
+                              m_HotkeyChords[static_cast<std::size_t>(i)])));
+    }
     settings.setValue(SER_AUTORECONNECT, autoReconnect);
+}
+
+QStringList StreamingPreferences::hotkeyChordList() const
+{
+    QStringList result;
+    const auto& chords = effectiveHotkeyChords();
+    for (int i = 0; i < productivity::kHotkeyActionCount; ++i) {
+        result.append(QString::fromStdString(
+            productivity::formatHotkeyChord(chords[static_cast<std::size_t>(i)])));
+    }
+    return result;
+}
+
+QStringList StreamingPreferences::hotkeyActionDisplayNames() const
+{
+    QStringList result;
+    for (int i = 0; i < productivity::kHotkeyActionCount; ++i) {
+        result.append(fromStringView(productivity::hotkeyActionDisplayName(
+            static_cast<productivity::HotkeyAction>(i))));
+    }
+    return result;
+}
+
+QString StreamingPreferences::hotkeyChord(int action) const
+{
+    if (action < 0 || action >= productivity::kHotkeyActionCount) {
+        return QString();
+    }
+    return QString::fromStdString(
+        productivity::formatHotkeyChord(effectiveHotkeyChords()[static_cast<std::size_t>(action)]));
+}
+
+QString StreamingPreferences::setHotkeyChord(int action, const QString& text)
+{
+    if (action < 0 || action >= productivity::kHotkeyActionCount) {
+        return QStringLiteral("Invalid hotkey action");
+    }
+    productivity::HotkeySet working = m_HotkeyChords;
+    std::string error;
+    if (!productivity::setHotkey(working,
+                                 static_cast<productivity::HotkeyAction>(action),
+                                 text.toStdString(), &error)) {
+        return QString::fromStdString(error);
+    }
+    m_HotkeyChords = working;
+    emit hotkeysChanged();
+    return QString();
+}
+
+void StreamingPreferences::applyHotkeyPreset(int legacyModifiers)
+{
+    m_HotkeyChords = productivity::legacyHotkeys(legacyModifiers);
+    emit hotkeysChanged();
+}
+
+QString StreamingPreferences::applyHotkeyOverrides(const QString& spec)
+{
+    productivity::HotkeySet working = m_HotkeyChords;
+    std::string error;
+    if (!productivity::applyHotkeyOverrides(working, spec.toStdString(), &error)) {
+        return QString::fromStdString(error);
+    }
+    m_CliHotkeyChords = working;
+    m_HasCliHotkeyOverrides = true;
+    emit hotkeysChanged();
+    return QString();
 }
 
 int StreamingPreferences::getDefaultBitrate(int width, int height, int fps, bool yuv444)

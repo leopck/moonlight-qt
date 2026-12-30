@@ -3,6 +3,8 @@
 #include "backend/computerseeker.h"
 #include "streaming/session.h"
 
+#include <QCoreApplication>
+#include <QDebug>
 #include <QPointer>
 #include <QTimer>
 
@@ -51,6 +53,20 @@ class LauncherPrivate
 
 public:
     LauncherPrivate(Launcher *q) : q_ptr(q) {}
+
+    void reportFailure(const QString& message)
+    {
+        Q_Q(Launcher);
+        if (m_Preferences && m_Preferences->isSecondary()) {
+            // Secondary processes have no visible UI; the primary reports the
+            // failed monitor using this process's exit status and output.
+            qWarning().noquote() << "Secondary monitor session failed:" << message;
+            QCoreApplication::quit();
+        }
+        else {
+            emit q->failed(message);
+        }
+    }
 
     void stopAppPolling()
     {
@@ -142,7 +158,7 @@ public:
                     QString msg = QObject::tr("Computer %1 has not been paired. "
                                               "Please open Moonlight to pair before streaming.")
                             .arg(event.computer->name);
-                    emit q->failed(msg);
+                    reportFailure(msg);
                 }
             }
             break;
@@ -169,7 +185,7 @@ public:
                     emit q->sessionCreated(m_App.name, session);
                 } else {
                     m_State = StateFailure;
-                    emit q->failed(QObject::tr("Quitting app failed, reason: %1").arg(event.errorMessage));
+                    reportFailure(QObject::tr("Quitting app failed, reason: %1").arg(event.errorMessage));
                 }
             }
             break;
@@ -177,12 +193,12 @@ public:
         case Event::Timedout:
             if (m_State == StateSeekComputer) {
                 m_State = StateFailure;
-                emit q->failed(QObject::tr("Failed to connect to %1").arg(m_ComputerName));
+                reportFailure(QObject::tr("Failed to connect to %1").arg(m_ComputerName));
             }
             if (m_State == StateSeekApp) {
                 stopAppPolling();
                 m_State = StateFailure;
-                emit q->failed(QObject::tr("Failed to find application %1").arg(m_AppName));
+                reportFailure(QObject::tr("Failed to find application %1").arg(m_AppName));
             }
             break;
         }

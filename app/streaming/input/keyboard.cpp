@@ -3,6 +3,7 @@
 #include <Limelight.h>
 #include "SDL_compat.h"
 
+#include <stdio.h>
 #include <string.h>
 #include <utility>
 
@@ -31,6 +32,11 @@ void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
     case KeyComboQuit:
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Detected quit key combo");
+
+        if (m_Secondary) {
+            std::fputs("PRODUCTIVITY_QUIT\n", stdout);
+            std::fflush(stdout);
+        }
 
         // Push a quit event to the main loop
         SDL_Event event;
@@ -165,8 +171,14 @@ void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Detected quitAndExit key combo");
 
-        // Indicate that we want to exit afterwards
-        Session::get()->setShouldExit(true);
+        if (m_Secondary) {
+            std::fputs("PRODUCTIVITY_QUIT_EXIT\n", stdout);
+            std::fflush(stdout);
+        }
+        else {
+            // Indicate that we want to exit afterwards
+            Session::get()->setShouldExit(true);
+        }
 
         // Push a quit event to the main loop
         SDL_Event quitExitEvent;
@@ -201,24 +213,6 @@ void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
     }
 }
 
-bool SdlInputHandler::matchesHotkeyModifiers(SDL_Keymod modifiers) const
-{
-    const SDL_Keymod relevantModifiers = static_cast<SDL_Keymod>(
-        modifiers & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT | KMOD_GUI));
-
-    switch (m_HotkeyModifiers) {
-    case StreamingPreferences::HM_CTRL_ALT_SHIFT:
-        return relevantModifiers == (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT);
-    case StreamingPreferences::HM_CTRL_ALT:
-        return relevantModifiers == (KMOD_CTRL | KMOD_ALT);
-    case StreamingPreferences::HM_ALT_SHIFT:
-        return relevantModifiers == (KMOD_ALT | KMOD_SHIFT);
-    case StreamingPreferences::HM_CTRL_SHIFT:
-        return relevantModifiers == (KMOD_CTRL | KMOD_SHIFT);
-    }
-
-    return false;
-}
 
 void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
 {
@@ -237,36 +231,32 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
         return;
     }
 
+    if (event->state == SDL_PRESSED) {
+        // A new press supersedes any consumed press whose key-up was lost
+        // (for example across a focus change), so its key-up is not swallowed.
+        m_UnforwardedKeys.remove(event->keysym.sym);
+    }
+
     if (event->state == SDL_PRESSED && Session::get()->isQuickHudVisible() &&
             Session::get()->handleQuickHudKey(event->keysym.sym)) {
         m_UnforwardedKeys.insert(event->keysym.sym);
         return;
     }
 
-    if (m_EnableSingleKeyHud && event->keysym.sym == SDLK_F9 &&
-            !(event->keysym.mod & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT | KMOD_GUI))) {
-        if (event->state == SDL_PRESSED) {
-            Session::get()->toggleQuickHud();
-            m_UnforwardedKeys.insert(event->keysym.sym);
-        }
-        return;
-    }
-
-    // Match the exact configured chord so extra modifiers never trigger a hotkey.
-    if (event->state == SDL_PRESSED && matchesHotkeyModifiers(static_cast<SDL_Keymod>(event->keysym.mod))) {
-        // First we test the SDLK combos for matches,
-        // that way we ensure that latin keyboard users
-        // can match to the key they see on their keyboards.
-        // If nothing matches that, we'll then go on to
-        // checking scancodes so non-latin keyboard users
-        // can have working hotkeys (though possibly in
-        // odd positions). We must do all SDLK tests before
-        // any scancode tests to avoid issues in cases
-        // where the SDLK for one shortcut collides with
-        // the scancode of another.
+    // Match each action's exact chord so extra modifiers never trigger a
+    // hotkey. All keycode tests run before any scancode test so Latin users
+    // match the key they see and non-Latin users can still match by position.
+    if (event->state == SDL_PRESSED) {
+        const std::uint8_t eventModifiers = static_cast<std::uint8_t>(
+            ((event->keysym.mod & KMOD_CTRL) ? productivity::ModCtrl : 0) |
+            ((event->keysym.mod & KMOD_ALT) ? productivity::ModAlt : 0) |
+            ((event->keysym.mod & KMOD_SHIFT) ? productivity::ModShift : 0) |
+            ((event->keysym.mod & KMOD_GUI) ? productivity::ModWin : 0));
 
         for (int i = 0; i < KeyComboMax; i++) {
-            if (m_SpecialKeyCombos[i].enabled && event->keysym.sym == m_SpecialKeyCombos[i].keyCode) {
+            if (m_SpecialKeyCombos[i].enabled &&
+                m_SpecialKeyCombos[i].modifiers == eventModifiers &&
+                event->keysym.sym == m_SpecialKeyCombos[i].keyCode) {
                 m_UnforwardedKeys.insert(event->keysym.sym);
                 performSpecialKeyCombo(m_SpecialKeyCombos[i].keyCombo);
                 return;
@@ -274,7 +264,9 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
         }
 
         for (int i = 0; i < KeyComboMax; i++) {
-            if (m_SpecialKeyCombos[i].enabled && event->keysym.scancode == m_SpecialKeyCombos[i].scanCode) {
+            if (m_SpecialKeyCombos[i].enabled &&
+                m_SpecialKeyCombos[i].modifiers == eventModifiers &&
+                event->keysym.scancode == m_SpecialKeyCombos[i].scanCode) {
                 m_UnforwardedKeys.insert(event->keysym.sym);
                 performSpecialKeyCombo(m_SpecialKeyCombos[i].keyCombo);
                 return;

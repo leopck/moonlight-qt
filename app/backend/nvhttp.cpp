@@ -273,37 +273,53 @@ NvHTTP::startApp(QString verb,
                  bool localAudio,
                  int gamepadMask,
                  bool persistGameControllersOnDisconnect,
-                 QString& rtspSessionUrl)
+                 QString& rtspSessionUrl,
+                 const QString& displayName,
+                 bool sendDisplay,
+                 bool productivitySecondary,
+                 productivity::HostDisplayAssignment* assignment)
 {
     int riKeyId;
 
     memcpy(&riKeyId, streamConfig->remoteInputAesIv, sizeof(riKeyId));
     riKeyId = qFromBigEndian(riKeyId);
 
-    QString response =
-            openConnectionToString(m_BaseUrlHttps,
-                                   verb,
-                                   "appid="+QString::number(appId)+
-                                   "&mode="+QString::number(streamConfig->width)+"x"+
-                                   QString::number(streamConfig->height)+"x"+
-                                   // Using an FPS value over 60 causes SOPS to default to 720p60,
-                                   // so force it to 0 to ensure the correct resolution is set. We
-                                   // used to use 60 here but that locked the frame rate to 60 FPS
-                                   // on GFE 3.20.3. We don't need this hack for Sunshine.
-                                   QString::number((streamConfig->fps > 60 && isGfe) ? 0 : streamConfig->fps)+
-                                   "&additionalStates=1&sops="+QString::number(sops ? 1 : 0)+
-                                   "&rikey="+QByteArray(streamConfig->remoteInputAesKey, sizeof(streamConfig->remoteInputAesKey)).toHex()+
-                                   "&rikeyid="+QString::number(riKeyId)+
-                                   ((streamConfig->supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) ?
-                                       "&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0" :
-                                        "")+
-                                   "&localAudioPlayMode="+QString::number(localAudio ? 1 : 0)+
-                                   "&surroundAudioInfo="+QString::number(SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(streamConfig->audioConfiguration))+
-                                   "&remoteControllersBitmap="+QString::number(gamepadMask)+
-                                   "&gcmap="+QString::number(gamepadMask)+
-                                   "&gcpersist="+QString::number(persistGameControllersOnDisconnect ? 1 : 0)+
-                                   LiGetLaunchUrlQueryParameters(),
-                                   LAUNCH_TIMEOUT_MS);
+    QString arguments =
+            "appid="+QString::number(appId)+
+            "&mode="+QString::number(streamConfig->width)+"x"+
+            QString::number(streamConfig->height)+"x"+
+            // Using an FPS value over 60 causes SOPS to default to 720p60,
+            // so force it to 0 to ensure the correct resolution is set. We
+            // used to use 60 here but that locked the frame rate to 60 FPS
+            // on GFE 3.20.3. We don't need this hack for Sunshine.
+            QString::number((streamConfig->fps > 60 && isGfe) ? 0 : streamConfig->fps)+
+            "&additionalStates=1&sops="+QString::number(sops ? 1 : 0)+
+            "&rikey="+QByteArray(streamConfig->remoteInputAesKey, sizeof(streamConfig->remoteInputAesKey)).toHex()+
+            "&rikeyid="+QString::number(riKeyId)+
+            ((streamConfig->supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) ?
+                "&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0" :
+                 "")+
+            "&localAudioPlayMode="+QString::number(localAudio ? 1 : 0)+
+            "&surroundAudioInfo="+QString::number(SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(streamConfig->audioConfiguration))+
+            "&remoteControllersBitmap="+QString::number(gamepadMask)+
+            "&gcmap="+QString::number(gamepadMask)+
+            "&gcpersist="+QString::number(persistGameControllersOnDisconnect ? 1 : 0)+
+            LiGetLaunchUrlQueryParameters();
+
+    if (sendDisplay) {
+        // An empty display= pins to the host's default display; names look
+        // like \\.\DISPLAY1 and must be percent-encoded as one query value.
+        arguments += "&display=" +
+                     QString::fromLatin1(QUrl::toPercentEncoding(displayName));
+    }
+    if (productivitySecondary) {
+        arguments += "&productivitySecondary=1";
+    }
+
+    QString response = openConnectionToString(m_BaseUrlHttps,
+                                              verb,
+                                              arguments,
+                                              LAUNCH_TIMEOUT_MS);
 
     qInfo() << "Launch response:" << response;
 
@@ -311,6 +327,74 @@ NvHTTP::startApp(QString verb,
     verifyResponseStatus(response);
 
     rtspSessionUrl = getXmlString(response, "sessionUrl0");
+
+    if (assignment != nullptr) {
+        *assignment = productivity::HostDisplayAssignment{};
+        QXmlStreamReader xmlReader(response);
+        configureXmlReader(xmlReader);
+        bool found = false;
+        if (xmlReader.readNextStartElement() && XML_NAME_EQUALS(xmlReader.name(), "root")) {
+            while (!found && xmlReader.readNextStartElement()) {
+                if (!XML_NAME_EQUALS(xmlReader.name(), "ProductivityDisplay")) {
+                    xmlReader.skipCurrentElement();
+                    continue;
+                }
+
+                productivity::HostDisplayAssignment parsed;
+                while (xmlReader.readNextStartElement()) {
+                    const auto name = xmlReader.name();
+                    if (XML_NAME_EQUALS(name, "Name")) {
+                        parsed.id = xmlReader.readElementText().toStdString();
+                    }
+                    else if (XML_NAME_EQUALS(name, "X")) {
+                        parsed.bounds.x = xmlReader.readElementText().trimmed().toInt();
+                    }
+                    else if (XML_NAME_EQUALS(name, "Y")) {
+                        parsed.bounds.y = xmlReader.readElementText().trimmed().toInt();
+                    }
+                    else if (XML_NAME_EQUALS(name, "Width")) {
+                        parsed.bounds.width = xmlReader.readElementText().trimmed().toInt();
+                    }
+                    else if (XML_NAME_EQUALS(name, "Height")) {
+                        parsed.bounds.height = xmlReader.readElementText().trimmed().toInt();
+                    }
+                    else if (XML_NAME_EQUALS(name, "DesktopX")) {
+                        parsed.desktop.x = xmlReader.readElementText().trimmed().toInt();
+                    }
+                    else if (XML_NAME_EQUALS(name, "DesktopY")) {
+                        parsed.desktop.y = xmlReader.readElementText().trimmed().toInt();
+                    }
+                    else if (XML_NAME_EQUALS(name, "DesktopWidth")) {
+                        parsed.desktop.width = xmlReader.readElementText().trimmed().toInt();
+                    }
+                    else if (XML_NAME_EQUALS(name, "DesktopHeight")) {
+                        parsed.desktop.height = xmlReader.readElementText().trimmed().toInt();
+                    }
+                    else if (XML_NAME_EQUALS(name, "TotalPixels")) {
+                        const qlonglong totalPixels =
+                            xmlReader.readElementText().trimmed().toLongLong();
+                        parsed.totalPixels = totalPixels > 0 ?
+                            static_cast<int64_t>(totalPixels) : 0;
+                    }
+                    else {
+                        // Tolerate unknown optional elements from newer hosts.
+                        xmlReader.skipCurrentElement();
+                    }
+                }
+                if (xmlReader.hasError()) {
+                    break;
+                }
+                if (!parsed.id.empty() && parsed.bounds.valid() && parsed.desktop.valid()) {
+                    parsed.present = true;
+                    *assignment = parsed;
+                    found = true;
+                }
+                else {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 void
@@ -457,6 +541,100 @@ NvHTTP::getAppList()
     }
 
     return apps;
+}
+
+QVector<productivity::HostDisplay>
+NvHTTP::getDisplayList()
+{
+    QString displayXml = openConnectionToString(m_BaseUrlHttps,
+                                                "displaylist",
+                                                nullptr,
+                                                REQUEST_TIMEOUT_MS,
+                                                NvLogLevel::NVLL_ERROR);
+    verifyResponseStatus(displayXml);
+
+    QXmlStreamReader xmlReader(displayXml);
+    configureXmlReader(xmlReader);
+    QVector<productivity::HostDisplay> displays;
+    if (xmlReader.readNextStartElement() && XML_NAME_EQUALS(xmlReader.name(), "root")) {
+        while (xmlReader.readNextStartElement()) {
+            if (!XML_NAME_EQUALS(xmlReader.name(), "Display")) {
+                xmlReader.skipCurrentElement();
+                continue;
+            }
+
+            productivity::HostDisplay display;
+            bool sawName = false;
+            bool sawX = false;
+            bool sawY = false;
+            bool sawWidth = false;
+            bool sawHeight = false;
+            while (xmlReader.readNextStartElement()) {
+                const auto name = xmlReader.name();
+                if (XML_NAME_EQUALS(name, "Name")) {
+                    display.id = xmlReader.readElementText().toStdString();
+                    sawName = true;
+                }
+                else if (XML_NAME_EQUALS(name, "Active")) {
+                    display.active = xmlReader.readElementText().trimmed().toInt() != 0;
+                }
+                else if (XML_NAME_EQUALS(name, "FriendlyName")) {
+                    display.name = xmlReader.readElementText().toStdString();
+                }
+                else if (XML_NAME_EQUALS(name, "X")) {
+                    display.bounds.x = xmlReader.readElementText().trimmed().toInt();
+                    sawX = true;
+                }
+                else if (XML_NAME_EQUALS(name, "Y")) {
+                    display.bounds.y = xmlReader.readElementText().trimmed().toInt();
+                    sawY = true;
+                }
+                else if (XML_NAME_EQUALS(name, "Width")) {
+                    display.bounds.width = xmlReader.readElementText().trimmed().toInt();
+                    sawWidth = true;
+                }
+                else if (XML_NAME_EQUALS(name, "Height")) {
+                    display.bounds.height = xmlReader.readElementText().trimmed().toInt();
+                    sawHeight = true;
+                }
+                else if (XML_NAME_EQUALS(name, "Primary")) {
+                    display.primary = xmlReader.readElementText().trimmed().toInt() != 0;
+                }
+                else if (XML_NAME_EQUALS(name, "Rotation")) {
+                    display.rotation = xmlReader.readElementText().trimmed().toInt();
+                }
+                else if (XML_NAME_EQUALS(name, "RefreshX100")) {
+                    display.refreshX100 = xmlReader.readElementText().trimmed().toInt();
+                }
+                else if (XML_NAME_EQUALS(name, "Hdr")) {
+                    display.hdr = xmlReader.readElementText().trimmed().toInt() != 0;
+                }
+                else {
+                    // Tolerate unknown optional elements from newer hosts.
+                    xmlReader.skipCurrentElement();
+                }
+            }
+            if (xmlReader.hasError()) {
+                break;
+            }
+            if (!sawName || display.id.empty()) {
+                continue;
+            }
+            if (display.name.empty()) {
+                display.name = display.id;
+            }
+            display.hasGeometry = sawX && sawY && sawWidth && sawHeight &&
+                                  display.bounds.width > 0 && display.bounds.height > 0;
+            displays.append(display);
+        }
+    }
+
+    if (xmlReader.hasError()) {
+        qWarning() << "Invalid displaylist XML:" << xmlReader.errorString();
+        throw std::runtime_error("Invalid displaylist XML");
+    }
+
+    return displays;
 }
 
 void
@@ -744,6 +922,9 @@ NvHTTP::openConnection(QUrl url,
 #endif
     disconnect(sslErrorsConnection);
 
+    QVariant statusCodeAttr = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
+    int httpStatusCode = statusCodeAttr.isValid() ? statusCodeAttr.toInt() : 0;
+
     // Handle error
     if (reply->error() != QNetworkReply::NoError)
     {
@@ -756,12 +937,13 @@ NvHTTP::openConnection(QUrl url,
             QtNetworkReplyException exception(QNetworkReply::TimeoutError,
                                               reason == "connection_timeout" ?
                                                   "Connection timed out" :
-                                                  "Request timed out");
+                                                  "Request timed out",
+                                              httpStatusCode);
             delete reply;
             throw exception;
         }
         else {
-            QtNetworkReplyException exception(reply->error(), reply->errorString());
+            QtNetworkReplyException exception(reply->error(), reply->errorString(), httpStatusCode);
             delete reply;
             throw exception;
         }
@@ -775,8 +957,6 @@ NvHTTP::openConnection(QUrl url,
 
     // Reject HTTP/HTTPS redirects explicitly because ManualRedirectPolicy leaves
     // reply->error() as QNetworkReply::NoError for 3xx responses.
-    QVariant statusCodeAttr = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
-    int httpStatusCode = statusCodeAttr.isValid() ? statusCodeAttr.toInt() : 0;
     if (reply->attribute(QNetworkRequest::RedirectionTargetAttribute).isValid() ||
         (httpStatusCode >= 300 && httpStatusCode < 400)) {
         if (logLevel >= NvLogLevel::NVLL_ERROR) {
@@ -786,7 +966,8 @@ NvHTTP::openConnection(QUrl url,
         QtNetworkReplyException exception(QNetworkReply::ProtocolFailure,
                                           httpStatusCode != 0 ?
                                               QString("Unexpected HTTP redirect (%1)").arg(httpStatusCode) :
-                                              QString("Unexpected HTTP redirect"));
+                                              QString("Unexpected HTTP redirect"),
+                                          httpStatusCode);
         delete reply;
         throw exception;
     }

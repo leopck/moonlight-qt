@@ -3,6 +3,7 @@
 #include "identitymanager.h"
 #include "nvapp.h"
 #include "nvaddress.h"
+#include "streaming/displaymap.h"
 
 #include <Limelight.h>
 
@@ -70,9 +71,10 @@ private:
 class QtNetworkReplyException : public std::exception
 {
 public:
-    QtNetworkReplyException(QNetworkReply::NetworkError error, QString errorText) :
+    QtNetworkReplyException(QNetworkReply::NetworkError error, QString errorText, int httpStatusCode = 0) :
         m_Error(error),
-        m_ErrorText(errorText.toUtf8())
+        m_ErrorText(errorText.toUtf8()),
+        m_HttpStatusCode(httpStatusCode)
     {
 
     }
@@ -92,6 +94,11 @@ public:
         return m_Error;
     }
 
+    int getHttpStatusCode() const
+    {
+        return m_HttpStatusCode;
+    }
+
     QString toQString() const
     {
         return QString::fromUtf8(m_ErrorText) + " (Error " + QString::number(m_Error) + ")";
@@ -100,6 +107,7 @@ public:
 private:
     QNetworkReply::NetworkError m_Error;
     QByteArray m_ErrorText;
+    int m_HttpStatusCode;
 };
 
 class NvHTTP : public QObject
@@ -180,10 +188,17 @@ public:
              bool localAudio,
              int gamepadMask,
              bool persistGameControllersOnDisconnect,
-             QString& rtspSessionUrl);
+             QString& rtspSessionUrl,
+             const QString& displayName = QString(),
+             bool sendDisplay = false,
+             bool productivitySecondary = false,
+             productivity::HostDisplayAssignment* assignment = nullptr);
 
     QVector<NvApp>
     getAppList();
+
+    QVector<productivity::HostDisplay>
+    getDisplayList();
 
     QImage
     getBoxArt(int appId);

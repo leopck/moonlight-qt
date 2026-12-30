@@ -192,6 +192,7 @@ SOURCES += \
     streaming/input/mouse.cpp \
     streaming/input/reltouch.cpp \
     streaming/clipboardmanager.cpp \
+    streaming/monitorprocesses.cpp \
     streaming/session.cpp \
     streaming/audio/audio.cpp \
     streaming/audio/renderers/sdlaud.cpp \
@@ -230,6 +231,9 @@ HEADERS += \
     settings/streamingpreferences.h \
     streaming/input/input.h \
     streaming/clipboardmanager.h \
+    streaming/displaymap.h \
+    streaming/hotkeys.h \
+    streaming/monitorprocesses.h \
     streaming/reconnectpolicy.h \
     streaming/session.h \
     streaming/audio/renderers/renderer.h \

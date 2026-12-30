@@ -1,4 +1,6 @@
 #include "commandlineparser.h"
+#include "streaming/displaymap.h"
+#include "streaming/monitorprocesses.h"
 
 #include <QCommandLineParser>
 #include <QPair>
@@ -6,6 +8,9 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+
+#include <string>
+#include <vector>
 
 #if defined(Q_OS_WIN)
 #include <qt_windows.h>
@@ -362,6 +367,12 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
     parser.addValueOption("bitrate", "bitrate in Kbps");
     parser.addValueOption("packet-size", "video packet size");
     parser.addChoiceOption("display-mode", "display mode", m_WindowModeMap.keys());
+    parser.addChoiceOption("displays", "display layout",
+                           QStringList() << "one" << "combined" << "separate");
+    parser.addValueOption("display", "host display name");
+    parser.addValueOption("display-map", "serialized host to local display map");
+    parser.addFlagOption("secondary", "secondary monitor session");
+    parser.addValueOption("hotkeys", "per-action hotkey overrides");
     parser.addChoiceOption("audio-config", "audio config", m_AudioConfigMap.keys());
     parser.addToggleOption("multi-controller", "multiple controller support");
     parser.addToggleOption("quit-after", "quit app after session");
@@ -455,6 +466,55 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
         preferences->windowMode = mapValue(m_WindowModeMap, parser.getChoiceOptionValue("display-mode"));
     }
 
+    // Resolve --displays option
+    if (parser.isSet("displays")) {
+        const QString displays = parser.getChoiceOptionValue("displays").toLower();
+        if (displays == "one") {
+            preferences->displayMode = StreamingPreferences::DM_ONE;
+        }
+        else if (displays == "combined") {
+            preferences->displayMode = StreamingPreferences::DM_COMBINED;
+        }
+        else {
+            preferences->displayMode = StreamingPreferences::DM_SEPARATE;
+        }
+    }
+
+    // Resolve --display option
+    if (parser.isSet("display")) {
+        const QString display = parser.value("display");
+        if (display.isEmpty()) {
+            parser.showError("Display name must not be empty");
+        }
+        preferences->cliDisplay = display;
+    }
+
+    // Resolve --display-map option
+    if (parser.isSet("display-map")) {
+        const QString displayMap = parser.value("display-map");
+        std::vector<productivity::HostDisplay> hosts;
+        std::vector<productivity::LocalDisplay> locals;
+        productivity::DisplayMapping mapping;
+        std::string mapError;
+        if (!productivity::parseDisplayMap(displayMap.toStdString(), hosts, locals, mapping, &mapError)) {
+            parser.showError(QString("Invalid --display-map: %1").arg(QString::fromStdString(mapError)));
+        }
+        preferences->cliDisplayMap = displayMap;
+    }
+
+    if (parser.isSet("secondary")) {
+        preferences->secondary = true;
+    }
+
+    // Resolve --hotkeys option (overrides saved chords for this run only)
+    if (parser.isSet("hotkeys")) {
+        const QString hotkeys = parser.value("hotkeys");
+        const QString hotkeyError = preferences->applyHotkeyOverrides(hotkeys);
+        if (!hotkeyError.isEmpty()) {
+            parser.showError(QString("Invalid --hotkeys: %1").arg(hotkeyError));
+        }
+    }
+
     // Resolve --vsync and --no-vsync options
     preferences->enableVsync = parser.getToggleOptionValue("vsync", preferences->enableVsync);
 
@@ -538,6 +598,10 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
         parser.showError("App not provided");
     }
     m_AppName = parser.positionalArguments().at(2);
+
+    if (preferences->secondary) {
+        productivity::startSecondaryStdinWatcher();
+    }
 }
 
 QString StreamCommandLineParser::getHost() const

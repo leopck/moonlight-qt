@@ -2,6 +2,9 @@
 
 #include <QObject>
 #include <QQmlEngine>
+#include <QStringList>
+
+#include "streaming/hotkeys.h"
 
 class StreamingPreferences : public QObject
 {
@@ -127,6 +130,36 @@ public:
     };
     Q_ENUM(HotkeyModifiers)
 
+    enum DisplayMode
+    {
+        DM_ONE,
+        DM_COMBINED,
+        DM_SEPARATE
+    };
+    Q_ENUM(DisplayMode)
+
+    Q_INVOKABLE QStringList hotkeyChordList() const;
+    Q_INVOKABLE QStringList hotkeyActionDisplayNames() const;
+    Q_INVOKABLE QString hotkeyChord(int action) const;
+    Q_INVOKABLE QString setHotkeyChord(int action, const QString& text);
+    Q_INVOKABLE void applyHotkeyPreset(int legacyModifiers);
+    Q_INVOKABLE QString applyHotkeyOverrides(const QString& spec);
+
+    int hotkeyActionCountConst() const
+    {
+        return productivity::kHotkeyActionCount;
+    }
+
+    const productivity::HotkeySet& effectiveHotkeyChords() const
+    {
+        return m_HasCliHotkeyOverrides ? m_CliHotkeyChords : m_HotkeyChords;
+    }
+
+    bool isSecondary() const
+    {
+        return secondary;
+    }
+
     Q_PROPERTY(int width MEMBER width NOTIFY displayModeChanged)
     Q_PROPERTY(int height MEMBER height NOTIFY displayModeChanged)
     Q_PROPERTY(int fps MEMBER fps NOTIFY displayModeChanged)
@@ -141,10 +174,11 @@ public:
     Q_PROPERTY(bool quitAppAfter MEMBER quitAppAfter NOTIFY quitAppAfterChanged)
     Q_PROPERTY(bool absoluteMouseMode MEMBER absoluteMouseMode NOTIFY absoluteMouseModeChanged)
     Q_PROPERTY(bool absoluteTouchMode MEMBER absoluteTouchMode NOTIFY absoluteTouchModeChanged)
-    Q_PROPERTY(bool spanAllDisplays MEMBER spanAllDisplays NOTIFY productivityChanged)
+    Q_PROPERTY(DisplayMode displayMode MEMBER displayMode NOTIFY displaysChanged)
     Q_PROPERTY(bool shareClipboard MEMBER shareClipboard NOTIFY productivityChanged)
-    Q_PROPERTY(HotkeyModifiers hotkeyModifiers MEMBER hotkeyModifiers NOTIFY hotkeyModifiersChanged)
-    Q_PROPERTY(bool enableSingleKeyHud MEMBER enableSingleKeyHud NOTIFY enableSingleKeyHudChanged)
+    Q_PROPERTY(QStringList hotkeyChordList READ hotkeyChordList NOTIFY hotkeysChanged)
+    Q_PROPERTY(QStringList hotkeyActionDisplayNames READ hotkeyActionDisplayNames CONSTANT)
+    Q_PROPERTY(int hotkeyActionCount READ hotkeyActionCountConst CONSTANT)
     Q_PROPERTY(bool autoReconnect MEMBER autoReconnect NOTIFY autoReconnectChanged)
     Q_PROPERTY(bool framePacing MEMBER framePacing NOTIFY framePacingChanged)
     Q_PROPERTY(bool connectionWarnings MEMBER connectionWarnings NOTIFY connectionWarningsChanged)
@@ -188,10 +222,8 @@ public:
     bool quitAppAfter;
     bool absoluteMouseMode;
     bool absoluteTouchMode;
-    bool spanAllDisplays;
+    DisplayMode displayMode;
     bool shareClipboard;
-    HotkeyModifiers hotkeyModifiers;
-    bool enableSingleKeyHud;
     bool autoReconnect;
     bool framePacing;
     bool connectionWarnings;
@@ -219,6 +251,11 @@ public:
     CaptureSysKeysMode captureSysKeysMode;
     RendererSelection rendererSelection;
 
+    // Runtime-only options from the stream command line.
+    QString cliDisplay;
+    QString cliDisplayMap;
+    bool secondary = false;
+
 signals:
     void displayModeChanged();
     void bitrateChanged();
@@ -232,8 +269,8 @@ signals:
     void enableMdnsChanged();
     void quitAppAfterChanged();
     void productivityChanged();
-    void hotkeyModifiersChanged();
-    void enableSingleKeyHudChanged();
+    void displaysChanged();
+    void hotkeysChanged();
     void autoReconnectChanged();
     void absoluteMouseModeChanged();
     void absoluteTouchModeChanged();
@@ -267,5 +304,8 @@ private:
     QString getSuffixFromLanguage(Language lang);
 
     QQmlEngine* m_QmlEngine;
+    productivity::HotkeySet m_HotkeyChords{};
+    productivity::HotkeySet m_CliHotkeyChords{};
+    bool m_HasCliHotkeyOverrides = false;
 };
 

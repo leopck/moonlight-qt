@@ -7,6 +7,100 @@
 
 #include <QtGlobal>
 
+#include <utility>
+
+static bool sdlKeysFromHotkeyKey(const std::string& key,
+                                 SDL_Keycode& keyCode,
+                                 SDL_Scancode& scanCode)
+{
+    if (key.size() == 1) {
+        const char c = key[0];
+        if (c >= 'A' && c <= 'Z') {
+            keyCode = static_cast<SDL_Keycode>(SDLK_a + (c - 'A'));
+            scanCode = static_cast<SDL_Scancode>(SDL_SCANCODE_A + (c - 'A'));
+            return true;
+        }
+        if (c >= '0' && c <= '9') {
+            keyCode = static_cast<SDL_Keycode>(c);
+            scanCode = c == '0' ? SDL_SCANCODE_0 :
+                       static_cast<SDL_Scancode>(SDL_SCANCODE_1 + (c - '1'));
+            return true;
+        }
+        return false;
+    }
+
+    if (key.size() >= 2 && key[0] == 'F') {
+        int number = 0;
+        bool digits = true;
+        for (std::size_t i = 1; i < key.size(); ++i) {
+            if (key[i] < '0' || key[i] > '9') {
+                digits = false;
+                break;
+            }
+            number = number * 10 + (key[i] - '0');
+        }
+        if (digits && number >= 1 && number <= 24) {
+            if (number <= 12) {
+                keyCode = static_cast<SDL_Keycode>(SDLK_F1 + (number - 1));
+                scanCode = static_cast<SDL_Scancode>(SDL_SCANCODE_F1 + (number - 1));
+            }
+            else {
+                // SDL places F13-F24 after a gap in its scancode table.
+                keyCode = static_cast<SDL_Keycode>(SDLK_F13 + (number - 13));
+                scanCode = static_cast<SDL_Scancode>(SDL_SCANCODE_F13 + (number - 13));
+            }
+            return true;
+        }
+    }
+
+    struct NamedKey {
+        const char* name;
+        SDL_Keycode keyCode;
+        SDL_Scancode scanCode;
+    };
+    static const NamedKey kNamedKeys[] = {
+        {"Space", SDLK_SPACE, SDL_SCANCODE_SPACE},
+        {"Tab", SDLK_TAB, SDL_SCANCODE_TAB},
+        {"Enter", SDLK_RETURN, SDL_SCANCODE_RETURN},
+        {"Esc", SDLK_ESCAPE, SDL_SCANCODE_ESCAPE},
+        {"Backspace", SDLK_BACKSPACE, SDL_SCANCODE_BACKSPACE},
+        {"Up", SDLK_UP, SDL_SCANCODE_UP},
+        {"Down", SDLK_DOWN, SDL_SCANCODE_DOWN},
+        {"Left", SDLK_LEFT, SDL_SCANCODE_LEFT},
+        {"Right", SDLK_RIGHT, SDL_SCANCODE_RIGHT},
+        {"Home", SDLK_HOME, SDL_SCANCODE_HOME},
+        {"End", SDLK_END, SDL_SCANCODE_END},
+        {"PageUp", SDLK_PAGEUP, SDL_SCANCODE_PAGEUP},
+        {"PageDown", SDLK_PAGEDOWN, SDL_SCANCODE_PAGEDOWN},
+        {"Insert", SDLK_INSERT, SDL_SCANCODE_INSERT},
+        {"Delete", SDLK_DELETE, SDL_SCANCODE_DELETE},
+        {"PrintScreen", SDLK_PRINTSCREEN, SDL_SCANCODE_PRINTSCREEN},
+        {"Pause", SDLK_PAUSE, SDL_SCANCODE_PAUSE},
+        {"CapsLock", SDLK_CAPSLOCK, SDL_SCANCODE_CAPSLOCK},
+        {"NumLock", SDLK_NUMLOCKCLEAR, SDL_SCANCODE_NUMLOCKCLEAR},
+        {"ScrollLock", SDLK_SCROLLLOCK, SDL_SCANCODE_SCROLLLOCK},
+        {"Minus", SDLK_MINUS, SDL_SCANCODE_MINUS},
+        {"Equals", SDLK_EQUALS, SDL_SCANCODE_EQUALS},
+        {"Comma", SDLK_COMMA, SDL_SCANCODE_COMMA},
+        {"Period", SDLK_PERIOD, SDL_SCANCODE_PERIOD},
+        {"Slash", SDLK_SLASH, SDL_SCANCODE_SLASH},
+        {"Backslash", SDLK_BACKSLASH, SDL_SCANCODE_BACKSLASH},
+        {"Semicolon", SDLK_SEMICOLON, SDL_SCANCODE_SEMICOLON},
+        {"Apostrophe", SDLK_APOSTROPHE, SDL_SCANCODE_APOSTROPHE},
+        {"Grave", SDLK_GRAVE, SDL_SCANCODE_GRAVE},
+        {"LeftBracket", SDLK_LEFTBRACKET, SDL_SCANCODE_LEFTBRACKET},
+        {"RightBracket", SDLK_RIGHTBRACKET, SDL_SCANCODE_RIGHTBRACKET},
+    };
+    for (const NamedKey& named : kNamedKeys) {
+        if (key == named.name) {
+            keyCode = named.keyCode;
+            scanCode = named.scanCode;
+            return true;
+        }
+    }
+    return false;
+}
+
 SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, int streamHeight)
     : m_Window(nullptr),
       m_MultiController(prefs.multiController),
@@ -23,9 +117,12 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
       m_OverrodeIgnoreDevices(false),
       m_OverrodeIgnoreDevicesExcept(false),
       m_CaptureSystemKeysMode(prefs.captureSysKeysMode),
-      m_HotkeyModifiers(prefs.hotkeyModifiers),
-      m_EnableSingleKeyHud(prefs.enableSingleKeyHud),
       m_MouseCursorCapturedVisibilityState(SDL_DISABLE),
+      m_Secondary(prefs.isSecondary()),
+      m_HasDisplayMap(false),
+      m_HasDisplayAssignment(false),
+      m_WindowOwnsDrag(false),
+      m_ForwardedMouseButtons(0),
       m_StreamWidth(streamWidth),
       m_StreamHeight(streamHeight),
       m_AbsoluteMouseMode(prefs.absoluteMouseMode),
@@ -33,6 +130,14 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
       m_DisabledTouchFeedback(false),
       m_CombinedDisplayMode(false)
 {
+    static_assert(static_cast<int>(KeyComboMax) == productivity::kHotkeyActionCount,
+                  "hotkey action count must match KeyCombo");
+    static_assert(static_cast<int>(KeyComboQuit) ==
+                  static_cast<int>(productivity::HotkeyAction::Quit),
+                  "KeyCombo order must match hotkey actions");
+    static_assert(static_cast<int>(KeyComboToggleQuickHud) ==
+                  static_cast<int>(productivity::HotkeyAction::Hud),
+                  "KeyCombo order must match hotkey actions");
     // System keys are always captured when running without a DE
     if (!WMUtils::isRunningDesktopEnvironment()) {
         m_CaptureSystemKeysMode = StreamingPreferences::CSK_ALWAYS;
@@ -77,66 +182,28 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4_RUMBLE, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE, "1");
 
-    // Populate special key combo configuration
-    m_SpecialKeyCombos[KeyComboQuit].keyCombo = KeyComboQuit;
-    m_SpecialKeyCombos[KeyComboQuit].keyCode = SDLK_q;
-    m_SpecialKeyCombos[KeyComboQuit].scanCode = SDL_SCANCODE_Q;
-    m_SpecialKeyCombos[KeyComboQuit].enabled = true;
-
-    m_SpecialKeyCombos[KeyComboUngrabInput].keyCombo = KeyComboUngrabInput;
-    m_SpecialKeyCombos[KeyComboUngrabInput].keyCode = SDLK_z;
-    m_SpecialKeyCombos[KeyComboUngrabInput].scanCode = SDL_SCANCODE_Z;
-    m_SpecialKeyCombos[KeyComboUngrabInput].enabled = WMUtils::isRunningDesktopEnvironment();
-
-    m_SpecialKeyCombos[KeyComboToggleFullScreen].keyCombo = KeyComboToggleFullScreen;
-    m_SpecialKeyCombos[KeyComboToggleFullScreen].keyCode = SDLK_x;
-    m_SpecialKeyCombos[KeyComboToggleFullScreen].scanCode = SDL_SCANCODE_X;
-    m_SpecialKeyCombos[KeyComboToggleFullScreen].enabled = WMUtils::isRunningDesktopEnvironment();
-
-    m_SpecialKeyCombos[KeyComboToggleStatsOverlay].keyCombo = KeyComboToggleStatsOverlay;
-    m_SpecialKeyCombos[KeyComboToggleStatsOverlay].keyCode = SDLK_s;
-    m_SpecialKeyCombos[KeyComboToggleStatsOverlay].scanCode = SDL_SCANCODE_S;
-    m_SpecialKeyCombos[KeyComboToggleStatsOverlay].enabled = true;
-
-    m_SpecialKeyCombos[KeyComboToggleMouseMode].keyCombo = KeyComboToggleMouseMode;
-    m_SpecialKeyCombos[KeyComboToggleMouseMode].keyCode = SDLK_m;
-    m_SpecialKeyCombos[KeyComboToggleMouseMode].scanCode = SDL_SCANCODE_M;
-    m_SpecialKeyCombos[KeyComboToggleMouseMode].enabled = true;
-
-    m_SpecialKeyCombos[KeyComboToggleCursorHide].keyCombo = KeyComboToggleCursorHide;
-    m_SpecialKeyCombos[KeyComboToggleCursorHide].keyCode = SDLK_c;
-    m_SpecialKeyCombos[KeyComboToggleCursorHide].scanCode = SDL_SCANCODE_C;
-    m_SpecialKeyCombos[KeyComboToggleCursorHide].enabled = true;
-
-    m_SpecialKeyCombos[KeyComboToggleMinimize].keyCombo = KeyComboToggleMinimize;
-    m_SpecialKeyCombos[KeyComboToggleMinimize].keyCode = SDLK_d;
-    m_SpecialKeyCombos[KeyComboToggleMinimize].scanCode = SDL_SCANCODE_D;
-    m_SpecialKeyCombos[KeyComboToggleMinimize].enabled = WMUtils::isRunningDesktopEnvironment();
-
-    m_SpecialKeyCombos[KeyComboPasteText].keyCombo = KeyComboPasteText;
-    m_SpecialKeyCombos[KeyComboPasteText].keyCode = SDLK_v;
-    m_SpecialKeyCombos[KeyComboPasteText].scanCode = SDL_SCANCODE_V;
-    m_SpecialKeyCombos[KeyComboPasteText].enabled = true;
-
-    m_SpecialKeyCombos[KeyComboTogglePointerRegionLock].keyCombo = KeyComboTogglePointerRegionLock;
-    m_SpecialKeyCombos[KeyComboTogglePointerRegionLock].keyCode = SDLK_l;
-    m_SpecialKeyCombos[KeyComboTogglePointerRegionLock].scanCode = SDL_SCANCODE_L;
-    m_SpecialKeyCombos[KeyComboTogglePointerRegionLock].enabled = true;
-
-    m_SpecialKeyCombos[KeyComboQuitAndExit].keyCombo = KeyComboQuitAndExit;
-    m_SpecialKeyCombos[KeyComboQuitAndExit].keyCode = SDLK_e;
-    m_SpecialKeyCombos[KeyComboQuitAndExit].scanCode = SDL_SCANCODE_E;
-    m_SpecialKeyCombos[KeyComboQuitAndExit].enabled = true;
-
-    m_SpecialKeyCombos[KeyComboToggleKeyboardGrab].keyCombo = KeyComboToggleKeyboardGrab;
-    m_SpecialKeyCombos[KeyComboToggleKeyboardGrab].keyCode = SDLK_k;
-    m_SpecialKeyCombos[KeyComboToggleKeyboardGrab].scanCode = SDL_SCANCODE_K;
-    m_SpecialKeyCombos[KeyComboToggleKeyboardGrab].enabled = WMUtils::isRunningDesktopEnvironment();
-
-    m_SpecialKeyCombos[KeyComboToggleQuickHud].keyCombo = KeyComboToggleQuickHud;
-    m_SpecialKeyCombos[KeyComboToggleQuickHud].keyCode = SDLK_h;
-    m_SpecialKeyCombos[KeyComboToggleQuickHud].scanCode = SDL_SCANCODE_H;
-    m_SpecialKeyCombos[KeyComboToggleQuickHud].enabled = true;
+    // Populate per-action hotkey chords from the effective preferences.
+    const productivity::HotkeySet& hotkeys = prefs.effectiveHotkeyChords();
+    for (int i = 0; i < productivity::kHotkeyActionCount; ++i) {
+        m_SpecialKeyCombos[i].keyCombo = static_cast<KeyCombo>(i);
+        m_SpecialKeyCombos[i].keyCode = SDLK_UNKNOWN;
+        m_SpecialKeyCombos[i].scanCode = SDL_SCANCODE_UNKNOWN;
+        m_SpecialKeyCombos[i].modifiers = hotkeys[static_cast<std::size_t>(i)].modifiers;
+        m_SpecialKeyCombos[i].enabled = false;
+        if (!hotkeys[static_cast<std::size_t>(i)].valid()) {
+            continue;
+        }
+        if (sdlKeysFromHotkeyKey(hotkeys[static_cast<std::size_t>(i)].key,
+                                 m_SpecialKeyCombos[i].keyCode,
+                                 m_SpecialKeyCombos[i].scanCode)) {
+            m_SpecialKeyCombos[i].enabled = true;
+        }
+        else {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Unsupported hotkey key: %s",
+                        hotkeys[static_cast<std::size_t>(i)].key.c_str());
+        }
+    }
 
     m_OldIgnoreDevices = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES);
     m_OldIgnoreDevicesExcept = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT);
@@ -178,49 +245,55 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
         m_OverrodeIgnoreDevicesExcept = true;
     }
 
-    // We must initialize joystick explicitly before gamecontroller in order
-    // to ensure we receive gamecontroller attach events for gamepads where
-    // SDL doesn't have a built-in mapping. By starting joystick first, we
-    // can allow mapping manager to update the mappings before GC attach
-    // events are generated.
-    SDL_assert(!SDL_WasInit(SDL_INIT_JOYSTICK));
-    if (SDL_InitSubSystem(SDL_INIT_JOYSTICK) != 0) {
-        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
-                     "SDL_InitSubSystem(SDL_INIT_JOYSTICK) failed: %s",
-                     SDL_GetError());
-    }
+    if (!m_Secondary) {
+        // We must initialize joystick explicitly before gamecontroller in order
+        // to ensure we receive gamecontroller attach events for gamepads where
+        // SDL doesn't have a built-in mapping. By starting joystick first, we
+        // can allow mapping manager to update the mappings before GC attach
+        // events are generated.
+        SDL_assert(!SDL_WasInit(SDL_INIT_JOYSTICK));
+        if (SDL_InitSubSystem(SDL_INIT_JOYSTICK) != 0) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "SDL_InitSubSystem(SDL_INIT_JOYSTICK) failed: %s",
+                         SDL_GetError());
+        }
 
-    MappingManager mappingManager;
-    mappingManager.applyMappings();
+        MappingManager mappingManager;
+        mappingManager.applyMappings();
 
-    // Flush gamepad arrival and departure events which may be queued before
-    // starting the gamecontroller subsystem again. This prevents us from
-    // receiving duplicate arrival and departure events for the same gamepad.
-    SDL_FlushEvent(SDL_CONTROLLERDEVICEADDED);
-    SDL_FlushEvent(SDL_CONTROLLERDEVICEREMOVED);
+        // Flush gamepad arrival and departure events which may be queued before
+        // starting the gamecontroller subsystem again. This prevents us from
+        // receiving duplicate arrival and departure events for the same gamepad.
+        SDL_FlushEvent(SDL_CONTROLLERDEVICEADDED);
+        SDL_FlushEvent(SDL_CONTROLLERDEVICEREMOVED);
 
-    // We need to reinit this each time, since you only get
-    // an initial set of gamepad arrival events once per init.
-    SDL_assert(!SDL_WasInit(SDL_INIT_GAMECONTROLLER));
-    if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) {
-        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
-                     "SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) failed: %s",
-                     SDL_GetError());
-    }
+        // We need to reinit this each time, since you only get
+        // an initial set of gamepad arrival events once per init.
+        SDL_assert(!SDL_WasInit(SDL_INIT_GAMECONTROLLER));
+        if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) failed: %s",
+                         SDL_GetError());
+        }
 
 #if !SDL_VERSION_ATLEAST(2, 0, 9)
-    SDL_assert(!SDL_WasInit(SDL_INIT_HAPTIC));
-    if (SDL_InitSubSystem(SDL_INIT_HAPTIC) != 0) {
-        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
-                     "SDL_InitSubSystem(SDL_INIT_HAPTIC) failed: %s",
-                     SDL_GetError());
-    }
+        SDL_assert(!SDL_WasInit(SDL_INIT_HAPTIC));
+        if (SDL_InitSubSystem(SDL_INIT_HAPTIC) != 0) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "SDL_InitSubSystem(SDL_INIT_HAPTIC) failed: %s",
+                         SDL_GetError());
+        }
 #endif
 
-    // Initialize the gamepad mask with currently attached gamepads to avoid
-    // causing gamepads to unexpectedly disappear and reappear on the host
-    // during stream startup as we detect currently attached gamepads one at a time.
-    m_GamepadMask = getAttachedGamepadMask();
+        // Initialize the gamepad mask with currently attached gamepads to avoid
+        // causing gamepads to unexpectedly disappear and reappear on the host
+        // during stream startup as we detect currently attached gamepads one at a time.
+        m_GamepadMask = getAttachedGamepadMask();
+    }
+    else {
+        // Secondary sessions never open or grab gamepads.
+        m_GamepadMask = 0;
+    }
 
     SDL_zero(m_GamepadState);
     SDL_zero(m_AbsTouch);
@@ -229,18 +302,20 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
 
 SdlInputHandler::~SdlInputHandler()
 {
-    for (int i = 0; i < MAX_GAMEPADS; i++) {
-        if (m_GamepadState[i].mouseEmulationTimer != 0) {
-            Session::get()->notifyMouseEmulationMode(false);
-            SDL_RemoveTimer(m_GamepadState[i].mouseEmulationTimer);
-        }
+    if (!m_Secondary) {
+        for (int i = 0; i < MAX_GAMEPADS; i++) {
+            if (m_GamepadState[i].mouseEmulationTimer != 0) {
+                Session::get()->notifyMouseEmulationMode(false);
+                SDL_RemoveTimer(m_GamepadState[i].mouseEmulationTimer);
+            }
 #if !SDL_VERSION_ATLEAST(2, 0, 9)
-        if (m_GamepadState[i].haptic != nullptr) {
-            SDL_HapticClose(m_GamepadState[i].haptic);
-        }
+            if (m_GamepadState[i].haptic != nullptr) {
+                SDL_HapticClose(m_GamepadState[i].haptic);
+            }
 #endif
-        if (m_GamepadState[i].controller != nullptr) {
-            SDL_GameControllerClose(m_GamepadState[i].controller);
+            if (m_GamepadState[i].controller != nullptr) {
+                SDL_GameControllerClose(m_GamepadState[i].controller);
+            }
         }
     }
 
@@ -248,19 +323,21 @@ SdlInputHandler::~SdlInputHandler()
     cancelTouchTimer(m_RelTouch.dragTimer);
     cancelTouchTimer(m_RelTouch.tapReleaseTimer);
 
+    if (!m_Secondary) {
 #if !SDL_VERSION_ATLEAST(2, 0, 9)
-    SDL_QuitSubSystem(SDL_INIT_HAPTIC);
-    SDL_assert(!SDL_WasInit(SDL_INIT_HAPTIC));
+        SDL_QuitSubSystem(SDL_INIT_HAPTIC);
+        SDL_assert(!SDL_WasInit(SDL_INIT_HAPTIC));
 #endif
 
-    SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
-    SDL_assert(!SDL_WasInit(SDL_INIT_GAMECONTROLLER));
+        SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
+        SDL_assert(!SDL_WasInit(SDL_INIT_GAMECONTROLLER));
 
-    SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
-    SDL_assert(!SDL_WasInit(SDL_INIT_JOYSTICK));
+        SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
+        SDL_assert(!SDL_WasInit(SDL_INIT_JOYSTICK));
 
-    // Return background event handling to off
-    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "0");
+        // Return background event handling to off
+        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "0");
+    }
 
     // Restore the ignored devices
     if (m_OverrodeIgnoreDevices) {
@@ -308,6 +385,20 @@ void SdlInputHandler::setCombinedDisplayMode(bool active, int streamWidth, int s
         m_StreamWidth = streamWidth;
         m_StreamHeight = streamHeight;
     }
+}
+
+void SdlInputHandler::setProductivityDisplayMap(std::vector<productivity::HostDisplay> hosts,
+                                                std::vector<productivity::LocalDisplay> locals,
+                                                productivity::DisplayMapping mapping,
+                                                productivity::HostDisplayAssignment assignment)
+{
+    m_HostDisplays = std::move(hosts);
+    m_LocalDisplays = std::move(locals);
+    m_DisplayMapping = std::move(mapping);
+    m_DisplayAssignment = std::move(assignment);
+    m_HasDisplayMap = !m_HostDisplays.empty() && !m_LocalDisplays.empty() &&
+                      m_DisplayMapping.hostToLocal.size() == m_HostDisplays.size();
+    m_HasDisplayAssignment = m_DisplayAssignment.present;
 }
 
 void SdlInputHandler::notifyFocusLost()
