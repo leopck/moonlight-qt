@@ -942,6 +942,78 @@ void testSendStopRaces()
     CHECK(queued > 0);
 }
 
+void stayConnected(HostSession& session)
+{
+    while (session.spin()) {
+    }
+}
+
+std::string serviceStatus(BulkConnection::Config config,
+                          quint16 micProbePort = 0)
+{
+    ReceivedClipboard received;
+    StdoutCapture captured;
+    BulkConnection client;
+    client.start(config, clientCallbacks(received));
+    CHECK(waitUntil([&] { return client.isUp(); }));
+    if (micProbePort != 0) {
+        QTcpSocket probe;
+        probe.connectToHost(QHostAddress::LocalHost, micProbePort);
+        CHECK(!probe.waitForConnected(200));
+        probe.abort();
+    }
+    QThread::msleep(30);
+    client.stop();
+    return captured.finish();
+}
+
+void testServiceOffers()
+{
+    {
+        HostServer server(stayConnected, true, 1, 0, {"drive", "mic"});
+        auto config = basicConfig(server);
+        config.services.drive = unusedLoopbackPort();
+        config.services.mic = unusedLoopbackPort();
+        const std::string output = serviceStatus(config);
+        CHECK(output.find("PRODUCTIVITY_SERVICE drive ready\n") != std::string::npos);
+        CHECK(output.find("PRODUCTIVITY_SERVICE mic ready\n") != std::string::npos);
+    }
+    {
+        HostServer server(stayConnected, true, 1, 0, {"mic"});
+        auto config = basicConfig(server);
+        config.services.drive = unusedLoopbackPort();
+        config.services.mic = unusedLoopbackPort();
+        const std::string output = serviceStatus(config);
+        CHECK(output.find("PRODUCTIVITY_SERVICE drive unavailable host-disabled\n") != std::string::npos);
+        CHECK(output.find("PRODUCTIVITY_SERVICE mic ready\n") != std::string::npos);
+    }
+    {
+        HostServer server(stayConnected, true, 1, 0, {"drive"});
+        auto config = basicConfig(server);
+        config.services.drive = unusedLoopbackPort();
+        config.services.mic = unusedLoopbackPort();
+        const std::string output = serviceStatus(config, config.services.mic);
+        CHECK(output.find("PRODUCTIVITY_SERVICE drive ready\n") != std::string::npos);
+        CHECK(output.find("PRODUCTIVITY_SERVICE mic unavailable host-disabled\n") != std::string::npos);
+    }
+    {
+        HostServer server(stayConnected);
+        auto config = basicConfig(server);
+        config.services.drive = unusedLoopbackPort();
+        const std::string output = serviceStatus(config);
+        CHECK(output.find("PRODUCTIVITY_SERVICE drive unavailable host-disabled\n") != std::string::npos);
+    }
+    {
+        HostServer server(stayConnected, true, 1, 0, {"future", "drive", "unknown"});
+        auto config = basicConfig(server);
+        config.services.drive = unusedLoopbackPort();
+        config.services.mic = unusedLoopbackPort();
+        const std::string output = serviceStatus(config);
+        CHECK(output.find("PRODUCTIVITY_SERVICE drive ready\n") != std::string::npos);
+        CHECK(output.find("PRODUCTIVITY_SERVICE mic unavailable host-disabled\n") != std::string::npos);
+    }
+}
+
 void testClipboardOverHostname()
 {
     const auto hostBytes = bytes(19000, 2);

@@ -228,6 +228,7 @@ public:
   bool validUpgrade() const;
   int status() const { return status_; }
   std::string_view header(std::string_view name) const;
+  std::vector<std::string> offeredServices() const;
   const std::string &bytes() const { return bytes_; }
 
 private:
@@ -239,6 +240,9 @@ private:
 };
 
 std::string buildUpgradeRequest(std::string_view host, std::string_view token);
-std::string buildUpgradeResponse(int status);
+std::vector<std::string> parseServicesHeader(std::string_view value);
+// Names are plain service names, in the order supplied by the host.
+std::string buildUpgradeResponse(
+  int status, std::vector<std::string_view> offered_services = {});
 
 }  // namespace productivity::bulk
