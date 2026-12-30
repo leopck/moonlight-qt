@@ -1,6 +1,5 @@
 TEMPLATE = app
 TARGET = bulkconnection_test
-DESTDIR = .
 
 QT = core network
 CONFIG += console c++17
