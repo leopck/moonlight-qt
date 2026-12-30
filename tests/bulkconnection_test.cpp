@@ -942,8 +942,12 @@ void testHelperFailure()
     config.services.drive = unused;
     ReceivedClipboard received;
     BulkConnection client;
+    const auto started = Clock::now();
     client.start(config, clientCallbacks(received));
-    CHECK(waitUntil([&] { return server.closing(); }, 4000));
+    CHECK(waitUntil([&] { return server.closing(); }, 40000));
+    // Windows retries a refused loopback connection for a while first.
+    std::printf("missing helper reported after %lld ms\n", static_cast<long long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count()));
     client.stop();
 }
 
