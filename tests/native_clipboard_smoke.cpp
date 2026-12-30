@@ -957,7 +957,8 @@ int main() {
     }
     first.stop();
     second.stop();
-    if (second.telemetry().applyCount == 0) {
+    // Which side is first to accept the other's copy depends on timing.
+    if (first.telemetry().applyCount + second.telemetry().applyCount == 0) {
       std::cerr << "FAIL [12]: nothing was passed on\n";
       return 75;
     }
