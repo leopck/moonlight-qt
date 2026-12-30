@@ -279,8 +279,27 @@ static void actionKeysAndNames()
     CHECK(formatHotkeyChord(disabled).empty());
 }
 
+static void altGrTypingNeverMatchesAChord()
+{
+    const HotkeySet defaults = legacyHotkeys(1); // Ctrl+Alt chords
+    const std::uint8_t altGr = pressedHotkeyModifiers(true, false, false, true, false, false);
+    const std::uint8_t altGrShift = pressedHotkeyModifiers(true, false, false, true, true, false);
+    for (const HotkeyChord& chord : defaults) {
+        CHECK(chord.modifiers != altGr);
+        CHECK(chord.modifiers != altGrShift);
+    }
+    CHECK(altGr != ModNone);
+
+    // Real Ctrl+Alt still works from either side of the keyboard.
+    CHECK(pressedHotkeyModifiers(true, false, true, false, false, false) == (ModCtrl | ModAlt));
+    CHECK(pressedHotkeyModifiers(false, true, false, true, false, false) == (ModCtrl | ModAlt));
+    CHECK(pressedHotkeyModifiers(false, false, false, true, true, false) == (ModAlt | ModShift));
+    CHECK(pressedHotkeyModifiers(false, false, false, false, false, false) == ModNone);
+}
+
 int main()
 {
+    altGrTypingNeverMatchesAChord();
     parseAndFormatRoundTrip();
     rejectsInvalidText();
     duplicateChordsAreRejected();
@@ -292,6 +311,6 @@ int main()
         std::fprintf(stderr, "%d check(s) failed\n", s_Failures);
         return 1;
     }
-    std::puts("hotkeys: 6/6 cases passed");
+    std::puts("hotkeys: 7/7 cases passed");
     return 0;
 }

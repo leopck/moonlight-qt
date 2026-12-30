@@ -280,6 +280,23 @@ inline std::string canonicalKeyName(std::string_view rawKey)
     return {};
 }
 
+// Modifier bits to compare with a chord. Many keyboard layouts type characters
+// with AltGr, which arrives as left Ctrl plus right Alt. AltGr+Q is '@' on a
+// German keyboard, so it must never match a Ctrl+Alt chord.
+inline std::uint8_t pressedHotkeyModifiers(bool leftCtrl, bool rightCtrl,
+                                           bool leftAlt, bool rightAlt,
+                                           bool shift, bool win)
+{
+    constexpr std::uint8_t typingWithAltGr = 0x80; // matches no chord
+    if (leftCtrl && rightAlt && !rightCtrl && !leftAlt) {
+        return typingWithAltGr;
+    }
+    return static_cast<std::uint8_t>((leftCtrl || rightCtrl ? ModCtrl : 0) |
+                                     (leftAlt || rightAlt ? ModAlt : 0) |
+                                     (shift ? ModShift : 0) |
+                                     (win ? ModWin : 0));
+}
+
 inline std::string formatHotkeyModifiers(std::uint8_t modifiers)
 {
     std::string result;

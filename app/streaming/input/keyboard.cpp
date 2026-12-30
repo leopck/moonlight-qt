@@ -247,11 +247,11 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
     // hotkey. All keycode tests run before any scancode test so Latin users
     // match the key they see and non-Latin users can still match by position.
     if (event->state == SDL_PRESSED) {
-        const std::uint8_t eventModifiers = static_cast<std::uint8_t>(
-            ((event->keysym.mod & KMOD_CTRL) ? productivity::ModCtrl : 0) |
-            ((event->keysym.mod & KMOD_ALT) ? productivity::ModAlt : 0) |
-            ((event->keysym.mod & KMOD_SHIFT) ? productivity::ModShift : 0) |
-            ((event->keysym.mod & KMOD_GUI) ? productivity::ModWin : 0));
+        const Uint16 mod = event->keysym.mod;
+        const std::uint8_t eventModifiers = productivity::pressedHotkeyModifiers(
+            (mod & KMOD_LCTRL) != 0, (mod & KMOD_RCTRL) != 0,
+            (mod & KMOD_LALT) != 0, (mod & KMOD_RALT) != 0,
+            (mod & KMOD_SHIFT) != 0, (mod & KMOD_GUI) != 0);
 
         for (int i = 0; i < KeyComboMax; i++) {
             if (m_SpecialKeyCombos[i].enabled &&
