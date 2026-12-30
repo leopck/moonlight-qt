@@ -1,4 +1,5 @@
 #include "clipboardmanager.h"
+#include "bulkconnection.h"
 
 #ifdef Q_OS_WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -40,8 +41,9 @@ ClipboardManager::~ClipboardManager()
     stop();
 }
 
-bool ClipboardManager::start(bool allowExtendedFormats)
+bool ClipboardManager::start(bool allowExtendedFormats, BulkConnection* bulkConnection)
 {
+    m_BulkConnection = bulkConnection;
 #ifdef Q_OS_WIN32
     if (m_Impl) {
         return false;
@@ -62,6 +64,11 @@ bool ClipboardManager::start(bool allowExtendedFormats)
                 return;
             }
 
+            const std::uint64_t serial = m_NewestCopy.fetch_add(1) + 1;
+            if (m_BulkConnection &&
+                    m_BulkConnection->sendClipboard(serial, formatId, totalBytes, fd)) {
+                return;
+            }
             int result = LiSendClipboardData(formatId, totalBytes, fd);
             if (result != 0) {
                 SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
@@ -82,6 +89,11 @@ bool ClipboardManager::start(bool allowExtendedFormats)
                 return false;
             }
 
+            const std::uint64_t serial = m_NewestCopy.fetch_add(1) + 1;
+            if (m_BulkConnection &&
+                    m_BulkConnection->sendClipboardBuffer(serial, format, std::move(bytes))) {
+                return true;
+            }
             const int result = LiSendClipboardBuffer(format, bytes.data(), bytes.size());
             if (result != 0) {
                 SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
@@ -140,6 +152,7 @@ void ClipboardManager::stop()
     }
 #endif
     m_Impl.reset();
+    m_BulkConnection = nullptr;
     m_Paused.store(false, std::memory_order_relaxed);
 }
 
@@ -268,6 +281,52 @@ bool ClipboardManager::applyRemoteBuffer(std::uint32_t format, const void* data,
     (void)data;
     (void)length;
     return false;
+#endif
+}
+
+void ClipboardManager::retryBulkSend(std::uint64_t serial, std::uint32_t format,
+                                     std::uint64_t total, int fd)
+{
+#ifdef Q_OS_WIN32
+    if (serial != m_NewestCopy.load(std::memory_order_acquire) || isPaused()) {
+        closeDescriptor(fd);
+        return;
+    }
+
+    if (_lseeki64(fd, 0, SEEK_SET) != 0) {
+        closeDescriptor(fd);
+        return;
+    }
+
+    const int result = LiSendClipboardData(format, total, fd);
+    if (result != 0) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Bulk clipboard fallback could not be queued: %d", result);
+    }
+#else
+    (void)serial;
+    (void)format;
+    (void)total;
+    closeDescriptor(fd);
+#endif
+}
+
+void ClipboardManager::retryBulkBuffer(std::uint64_t serial, std::uint32_t format,
+                                       std::vector<std::uint8_t>&& bytes)
+{
+#ifdef Q_OS_WIN32
+    if (serial != m_NewestCopy.load(std::memory_order_acquire) || isPaused()) {
+        return;
+    }
+    const int result = LiSendClipboardBuffer(format, bytes.data(), bytes.size());
+    if (result != 0) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Bulk clipboard buffer fallback could not be queued: %d", result);
+    }
+#else
+    (void)serial;
+    (void)format;
+    (void)bytes;
 #endif
 }
 

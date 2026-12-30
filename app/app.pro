@@ -179,6 +179,9 @@ SOURCES += \
     backend/boxartmanager.cpp \
     backend/richpresencemanager.cpp \
     cli/commandlineparser.cpp \
+    streaming/bulkconnection.cpp \
+    productivity/bulk_link.cpp \
+    productivity/mux.cpp \
     cli/listapps.cpp \
     cli/quitstream.cpp \
     cli/startstream.cpp \
@@ -225,6 +228,9 @@ HEADERS += \
     backend/boxartmanager.h \
     backend/richpresencemanager.h \
     cli/commandlineparser.h \
+    streaming/bulkconnection.h \
+    productivity/bulk_link.h \
+    productivity/mux.h \
     cli/listapps.h \
     cli/quitstream.h \
     cli/startstream.h \

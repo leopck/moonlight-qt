@@ -277,8 +277,12 @@ NvHTTP::startApp(QString verb,
                  const QString& displayName,
                  bool sendDisplay,
                  bool productivitySecondary,
-                 productivity::HostDisplayAssignment* assignment)
+                 productivity::HostDisplayAssignment* assignment,
+                 QByteArray* productivityBulkToken)
 {
+    if (productivityBulkToken != nullptr) {
+        productivityBulkToken->clear();
+    }
     int riKeyId;
 
     memcpy(&riKeyId, streamConfig->remoteInputAesIv, sizeof(riKeyId));
@@ -321,12 +325,26 @@ NvHTTP::startApp(QString verb,
                                               arguments,
                                               LAUNCH_TIMEOUT_MS);
 
-    qInfo() << "Launch response:" << response;
+    // The response contains the bulk bearer token. Never log the XML.
 
     // Throws if the request failed
     verifyResponseStatus(response);
 
     rtspSessionUrl = getXmlString(response, "sessionUrl0");
+
+    if (productivityBulkToken != nullptr) {
+        const QString token = getXmlString(response, "productivityBulkToken");
+        bool valid = token.size() == 64;
+        for (QChar c : token) {
+            const ushort value = c.unicode();
+            valid = valid && ((value >= '0' && value <= '9') ||
+                              (value >= 'a' && value <= 'f') ||
+                              (value >= 'A' && value <= 'F'));
+        }
+        if (valid) {
+            *productivityBulkToken = token.toLatin1();
+        }
+    }
 
     if (assignment != nullptr) {
         *assignment = productivity::HostDisplayAssignment{};

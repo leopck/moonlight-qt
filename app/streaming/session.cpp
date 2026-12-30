@@ -377,14 +377,101 @@ void Session::clClipboardBufferReceived(uint32_t format, const void* data, size_
 }
 #endif
 
+void Session::startBulkConnection(const NvAddress& address, uint16_t httpsPort,
+                                   const QSslCertificate& serverCertificate,
+                                   const QByteArray& token, bool clipboardEnabled)
+{
+    m_BulkConnection.reset();
+    if (m_IsSecondary) {
+        return;
+    }
+
+    BulkConnection::Config config;
+    config.hostName = address.address();
+    config.httpsPort = httpsPort;
+    config.serverCertificate = serverCertificate;
+    config.token = token;
+    config.clipboardEnabled = clipboardEnabled;
+    const QStringList entries = m_Preferences->cliServices.split(';', Qt::SkipEmptyParts);
+    for (const QString& entry : entries) {
+        const QStringList pair = entry.split('=');
+        const quint16 port = pair.at(1).toUShort();
+        if (pair.at(0) == "drive") {
+            config.services.drive = port;
+        }
+        else if (pair.at(0) == "print") {
+            config.services.print = port;
+        }
+        else {
+            config.services.mic = port;
+        }
+    }
+    if (!clipboardEnabled && !config.services.any()) {
+        return;
+    }
+    if (token.size() != 64) {
+        const auto reportUnavailable = [](const char* name) {
+            std::printf("PRODUCTIVITY_SERVICE %s unavailable host unsupported\n", name);
+        };
+        if (config.services.drive != 0) {
+            reportUnavailable("drive");
+        }
+        if (config.services.print != 0) {
+            reportUnavailable("print");
+        }
+        if (config.services.mic != 0) {
+            reportUnavailable("mic");
+        }
+        std::fflush(stdout);
+        return;
+    }
+
+    BulkConnection::Callbacks callbacks;
+    callbacks.onClipboard = [this](std::uint32_t format, std::uint64_t total, int fd) {
+        std::lock_guard<std::mutex> lock(m_ClipboardMutex);
+        if (m_ClipboardManager) {
+            m_ClipboardManager->applyRemote(format, total, fd);
+        }
+        else {
+            ClipboardManager::closeDescriptor(fd);
+        }
+    };
+    callbacks.onSendAborted = [this](std::uint64_t serial, std::uint32_t format,
+                                     std::uint64_t total, int fd) {
+        std::lock_guard<std::mutex> lock(m_ClipboardMutex);
+        if (m_ClipboardManager) {
+            m_ClipboardManager->retryBulkSend(serial, format, total, fd);
+        }
+        else {
+            ClipboardManager::closeDescriptor(fd);
+        }
+    };
+    callbacks.onBufferAborted = [this](std::uint64_t serial, std::uint32_t format,
+                                       std::vector<std::uint8_t>&& bytes) {
+        std::lock_guard<std::mutex> lock(m_ClipboardMutex);
+        if (m_ClipboardManager) {
+            m_ClipboardManager->retryBulkBuffer(serial, format, std::move(bytes));
+        }
+    };
+    m_BulkConnection = std::make_unique<BulkConnection>();
+    m_BulkConnection->start(config, std::move(callbacks));
+}
+
 void Session::stopClipboardManager()
 {
+    // Stop sends while BulkConnection remains alive for native captures.
+    if (m_BulkConnection) {
+        m_BulkConnection->stop();
+    }
     SDL_EventState(SDL_DROPFILE, SDL_DISABLE);
 
     // A receive callback must finish before the wrapper destroys the native
     // worker that it is calling into.
-    std::lock_guard<std::mutex> lock(m_ClipboardMutex);
-    m_ClipboardManager.reset();
+    {
+        std::lock_guard<std::mutex> lock(m_ClipboardMutex);
+        m_ClipboardManager.reset();
+    }
+    m_BulkConnection.reset();
     m_ExtendedClipboardActive = false;
     m_ClipboardPaused = false;
 }
@@ -827,6 +914,10 @@ bool Session::initialize(QQuickWindow* qtWindow)
         m_StreamConfig.clientFeatures |= LI_FF_CLIPBOARD_V1 | LI_FF_CLIPBOARD_EXT_FORMATS_V1;
     }
 #endif
+    if (!m_IsSecondary &&
+            (m_Preferences->shareClipboard || !m_Preferences->cliServices.isEmpty())) {
+        m_StreamConfig.clientFeatures |= LI_FF_PRODUCTIVITY_BULK_V1;
+    }
     if (!m_IsSecondary && m_Preferences->displayMode == StreamingPreferences::DM_COMBINED) {
         m_StreamConfig.clientFeatures |= LI_FF_COMBINED_DISPLAY_V1;
     }
@@ -2458,6 +2549,7 @@ bool Session::startConnectionAsync(bool reconnecting)
     }
 
     QString rtspSessionUrl;
+    QByteArray bulkToken;
     productivity::HostDisplayAssignment assignment;
     auto startAppWithRetry = [&](NvHTTP& http, const QString& verb, bool sendDisplayNow,
                                  productivity::HostDisplayAssignment* outAssignment) {
@@ -2474,7 +2566,8 @@ bool Session::startConnectionAsync(bool reconnecting)
                               m_DisplayId,
                               sendDisplayNow,
                               m_IsSecondary,
-                              outAssignment);
+                              outAssignment,
+                              &bulkToken);
                 return;
             }
             catch (const GfeHttpResponseException& e) {
@@ -2749,13 +2842,18 @@ bool Session::startConnectionAsync(bool reconnecting)
         }
     }
 
+    const bool bulkClipboardEnabled = !m_IsSecondary && m_Preferences->shareClipboard &&
+                                      LiIsClipboardNegotiated();
+    startBulkConnection(activeAddress, activeHttpsPort, serverCert,
+                        bulkToken, bulkClipboardEnabled);
+
 #ifdef Q_OS_WIN32
     if (!m_IsSecondary && m_Preferences->shareClipboard) {
         if (LiIsClipboardNegotiated()) {
             const bool extendedFormats = LiIsClipboardExtendedFormatsNegotiated();
             std::lock_guard<std::mutex> lock(m_ClipboardMutex);
             m_ClipboardManager = std::make_unique<ClipboardManager>();
-            if (m_ClipboardManager->start(extendedFormats)) {
+            if (m_ClipboardManager->start(extendedFormats, m_BulkConnection.get())) {
                 m_ExtendedClipboardActive = extendedFormats;
                 SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
                 SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Encrypted native clipboard sync active");

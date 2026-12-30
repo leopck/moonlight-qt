@@ -192,7 +192,8 @@ public:
              const QString& displayName = QString(),
              bool sendDisplay = false,
              bool productivitySecondary = false,
-             productivity::HostDisplayAssignment* assignment = nullptr);
+             productivity::HostDisplayAssignment* assignment = nullptr,
+             QByteArray* productivityBulkToken = nullptr);
 
     QVector<NvApp>
     getAppList();

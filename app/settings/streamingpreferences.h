@@ -254,6 +254,7 @@ public:
     // Runtime-only options from the stream command line.
     QString cliDisplay;
     QString cliDisplayMap;
+    QString cliServices;
     bool secondary = false;
 
 signals:

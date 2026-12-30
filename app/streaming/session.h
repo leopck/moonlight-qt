@@ -21,6 +21,7 @@
 #include "video/overlaymanager.h"
 
 #include "clipboardmanager.h"
+#include "bulkconnection.h"
 #include "displaymap.h"
 #include "reconnectpolicy.h"
 
@@ -154,6 +155,9 @@ private:
     void notifyMouseEmulationMode(bool enabled);
     void updateStatusOverlay();
     void stopClipboardManager();
+    void startBulkConnection(const NvAddress& address, uint16_t httpsPort,
+                             const QSslCertificate& serverCertificate,
+                             const QByteArray& token, bool clipboardEnabled);
 
     void updateOptimalWindowDisplayMode();
 
@@ -243,6 +247,7 @@ private:
     // Serializes native clipboard callbacks with manager startup and teardown.
     std::mutex m_ClipboardMutex;
     std::unique_ptr<ClipboardManager> m_ClipboardManager;
+    std::unique_ptr<BulkConnection> m_BulkConnection;
     int m_MouseEmulationRefCount;
     bool m_ConnectionPoor = false;
     QByteArray m_StreamStartWarning;

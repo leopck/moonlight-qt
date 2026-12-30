@@ -373,6 +373,7 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
     parser.addValueOption("display-map", "serialized host to local display map");
     parser.addFlagOption("secondary", "secondary monitor session");
     parser.addValueOption("hotkeys", "per-action hotkey overrides");
+    parser.addValueOption("services", "productivity services (drive=8090;print=9100;mic=9200)");
     parser.addChoiceOption("audio-config", "audio config", m_AudioConfigMap.keys());
     parser.addToggleOption("multi-controller", "multiple controller support");
     parser.addToggleOption("quit-after", "quit app after session");
@@ -504,6 +505,29 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
 
     if (parser.isSet("secondary")) {
         preferences->secondary = true;
+    }
+
+    if (parser.isSet("services")) {
+        static const QRegularExpression servicePattern(
+            "^(drive|print|mic)=([0-9]{1,5})$");
+        const QString services = parser.value("services");
+        bool seenDrive = false;
+        bool seenPrint = false;
+        bool seenMic = false;
+        for (const QString& entry : services.split(';', Qt::KeepEmptyParts)) {
+            const QRegularExpressionMatch match = servicePattern.match(entry);
+            if (!match.hasMatch()) {
+                parser.showError("Invalid --services entry: " + entry);
+            }
+            const QString name = match.captured(1);
+            const int port = match.captured(2).toInt();
+            bool& seen = name == "drive" ? seenDrive : name == "print" ? seenPrint : seenMic;
+            if (port < 1 || port > 65535 || seen) {
+                parser.showError("Invalid or duplicate --services entry: " + entry);
+            }
+            seen = true;
+        }
+        preferences->cliServices = services;
     }
 
     // Resolve --hotkeys option (overrides saved chords for this run only)
