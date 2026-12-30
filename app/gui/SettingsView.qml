@@ -1257,6 +1257,22 @@ Flickable {
                 }
 
                 CheckBox {
+                    id: autoReconnectCheck
+                    width: parent.width
+                    text: qsTr("Automatically reconnect after connection loss")
+                    font.pointSize: 12
+                    checked: StreamingPreferences.autoReconnect
+                    onCheckedChanged: {
+                        StreamingPreferences.autoReconnect = checked
+                    }
+
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 5000
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Tries to resume the app up to four times with 1, 2, 4, and 8 second delays. Press Esc to cancel.")
+                }
+
+                CheckBox {
                     id: configurationWarningsCheck
                     width: parent.width
                     text: qsTr("Show configuration warnings")

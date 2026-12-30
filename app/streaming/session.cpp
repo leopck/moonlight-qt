@@ -29,10 +29,14 @@
 #define SDL_CODE_GAMECONTROLLER_SET_CONTROLLER_LED 104
 #define SDL_CODE_GAMECONTROLLER_SET_ADAPTIVE_TRIGGERS 105
 #define SDL_CODE_CONNECTION_TERMINATED 106
+#define SDL_CODE_CONNECTION_STATUS 107
 
 #include <openssl/rand.h>
 
+#include <chrono>
+
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QReadLocker>
 #include <QRunnable>
 #include <QThread>
@@ -98,6 +102,14 @@ void Session::clStageStarting(int stage)
 
 void Session::clStageFailed(int stage, int errorCode)
 {
+    // A later attempt can succeed, so don't queue an error dialog for this one.
+    if (s_ActiveSession->m_Reconnecting) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Reconnection failed at %s: %d",
+                    LiGetStageName(stage), errorCode);
+        return;
+    }
+
     // Perform the port test now, while we're on the async connection thread and not blocking the UI.
     unsigned int portFlags = LiGetPortFlagsFromStage(stage);
     if (s_ActiveSession->m_Preferences->detectNetworkBlocking && portFlags != 0) {
@@ -195,27 +207,11 @@ void Session::clConnectionStatusUpdate(int connectionStatus)
                 "Connection status update: %d",
                 connectionStatus);
 
-    if (!s_ActiveSession->m_Preferences->connectionWarnings) {
-        return;
-    }
-
-    if (s_ActiveSession->m_MouseEmulationRefCount > 0) {
-        // Don't display the overlay if mouse emulation is already using it
-        return;
-    }
-
-    switch (connectionStatus)
-    {
-    case CONN_STATUS_POOR:
-        s_ActiveSession->m_OverlayManager.updateOverlayText(Overlay::OverlayStatusUpdate,
-                                                            s_ActiveSession->m_StreamConfig.bitrate > 5000 ?
-                                                                "Slow connection to PC\nReduce your bitrate" : "Poor connection to PC");
-        s_ActiveSession->m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, true);
-        break;
-    case CONN_STATUS_OKAY:
-        s_ActiveSession->m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
-        break;
-    }
+    SDL_Event event = {};
+    event.type = SDL_USEREVENT;
+    event.user.code = SDL_CODE_CONNECTION_STATUS;
+    event.user.data1 = reinterpret_cast<void*>(static_cast<intptr_t>(connectionStatus));
+    SDL_PushEvent(&event);
 }
 
 void Session::clSetHdrMode(bool enabled)
@@ -618,6 +614,10 @@ Session::Session(QSharedPointer<NvComputer> computer, NvApp& app, StreamingPrefe
       m_TerminationErrorCode(0),
       m_InputHandler(nullptr),
       m_MouseEmulationRefCount(0),
+      m_ConnectionPoor(false),
+      m_Reconnecting(false),
+      m_UserRequestedQuit(false),
+      m_ReconnectCountdownSeconds(0),
       m_FlushingWindowEventsRef(0),
       m_ShouldExit(false),
       m_AsyncConnectionSuccess(false),
@@ -745,11 +745,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
                 "Video bitrate: %d kbps",
                 m_StreamConfig.bitrate);
 
-    RAND_bytes(reinterpret_cast<unsigned char*>(m_StreamConfig.remoteInputAesKey),
-               sizeof(m_StreamConfig.remoteInputAesKey));
-
-    // Only the first 4 bytes are populated in the RI key IV
-    RAND_bytes(reinterpret_cast<unsigned char*>(m_StreamConfig.remoteInputAesIv), 4);
+    generateRemoteInputKey();
 
     switch (m_Preferences->audioConfig)
     {
@@ -1676,38 +1672,83 @@ void Session::notifyMouseEmulationMode(bool enabled)
 {
     m_MouseEmulationRefCount += enabled ? 1 : -1;
     SDL_assert(m_MouseEmulationRefCount >= 0);
+    updateStatusOverlay();
+}
 
-    // We re-use the status update overlay for mouse mode notification
-    if (m_MouseEmulationRefCount > 0) {
-        m_OverlayManager.updateOverlayText(Overlay::OverlayStatusUpdate, "Gamepad mouse mode active\nLong press Start to deactivate");
-        m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, true);
+void Session::generateRemoteInputKey()
+{
+    RAND_bytes(reinterpret_cast<unsigned char*>(m_StreamConfig.remoteInputAesKey),
+               sizeof(m_StreamConfig.remoteInputAesKey));
+
+    // Only the first 4 bytes are populated in the RI key IV
+    RAND_bytes(reinterpret_cast<unsigned char*>(m_StreamConfig.remoteInputAesIv), 4);
+}
+
+void Session::updateStatusOverlay()
+{
+    const char* text = nullptr;
+    QByteArray reconnectText;
+
+    if (m_Reconnecting) {
+        const QString progress = QStringLiteral("(attempt %1/%2), press Esc to cancel")
+                .arg(m_ReconnectPolicy.attempt())
+                .arg(ReconnectPolicy::k_MaxAttempts);
+        reconnectText = (m_ReconnectCountdownSeconds > 0 ?
+                    QStringLiteral("Connection lost - reconnecting in %1s %2")
+                        .arg(m_ReconnectCountdownSeconds).arg(progress) :
+                    QStringLiteral("Connection lost - reconnecting now %1").arg(progress)).toUtf8();
+        text = reconnectText.constData();
+
+        // The overlay needs video frames, which stop when we disconnect.
+        SDL_SetWindowTitle(m_Window, text);
     }
-    else {
-        m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
+    else if (m_MouseEmulationRefCount > 0) {
+        text = "Gamepad mouse mode active\nLong press Start to deactivate";
     }
+    else if (m_ConnectionPoor && m_Preferences->connectionWarnings) {
+        text = m_StreamConfig.bitrate > 5000 ?
+                "Slow connection to PC\nReduce your bitrate" : "Poor connection to PC";
+    }
+
+    if (text != nullptr) {
+        m_OverlayManager.updateOverlayText(Overlay::OverlayStatusUpdate, text);
+    }
+    m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, text != nullptr);
 }
 
 class AsyncConnectionStartThread : public QThread
 {
 public:
-    AsyncConnectionStartThread(Session* session) :
+    AsyncConnectionStartThread(Session* session, bool reconnecting = false) :
         QThread(nullptr),
-        m_Session(session)
+        m_Session(session),
+        m_IsReconnecting(reconnecting)
     {
         setObjectName("Async Conn Start");
     }
 
     void run() override
     {
-        m_Session->m_AsyncConnectionSuccess = m_Session->startConnectionAsync();
+        m_Session->m_AsyncConnectionSuccess = m_Session->startConnectionAsync(m_IsReconnecting);
     }
 
     Session* m_Session;
+    bool m_IsReconnecting;
 };
 
 // Called in a non-main thread
-bool Session::startConnectionAsync()
+bool Session::startConnectionAsync(bool reconnecting)
 {
+    const auto reportError = [this, reconnecting](const QString& text) {
+        if (reconnecting) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Reconnection failed: %s", qPrintable(text));
+        }
+        else {
+            emit displayLaunchError(text);
+        }
+    };
+
     NvAddress activeAddress;
     uint16_t activeHttpsPort = 0;
     QSslCertificate serverCert;
@@ -1761,7 +1802,8 @@ bool Session::startConnectionAsync()
 
     // The UI should have ensured the old game was already quit
     // if we decide to stream a different game.
-    Q_ASSERT(currentGameId == 0 ||
+    Q_ASSERT(reconnecting ||
+             currentGameId == 0 ||
              currentGameId == m_App.id);
 
     QString rtspSessionUrl;
@@ -1773,6 +1815,14 @@ bool Session::startConnectionAsync()
                     !isNvidiaServerSoftware,
                     nullptr,
                     isCaTrusted);
+        if (reconnecting) {
+            // Polling stopped when streaming started, so refresh the app state.
+            currentGameId = http.getCurrentGame(http.getServerInfo(NvHTTP::NVLL_ERROR, true));
+            if (currentGameId != 0 && currentGameId != m_App.id) {
+                reportError(tr("Host returned error: %1").arg(tr("Another app is running")));
+                return false;
+            }
+        }
         http.startApp(currentGameId != 0 ? "resume" : "launch",
                       isNvidiaServerSoftware,
                       m_App.id, &m_StreamConfig,
@@ -1782,10 +1832,10 @@ bool Session::startConnectionAsync()
                       !m_Preferences->multiController,
                       rtspSessionUrl);
     } catch (const GfeHttpResponseException& e) {
-        emit displayLaunchError(tr("Host returned error: %1").arg(e.toQString()));
+        reportError(tr("Host returned error: %1").arg(e.toQString()));
         return false;
     } catch (const QtNetworkReplyException& e) {
-        emit displayLaunchError(e.toQString());
+        reportError(e.toQString());
         return false;
     }
 
@@ -1878,8 +1928,122 @@ bool Session::startConnectionAsync()
         return false;
     }
 
-    emit connectionStarted();
+    // Reconnecting resumes the existing SDL loop without another segue.
+    if (!reconnecting) {
+        emit connectionStarted();
+    }
     return true;
+}
+
+static uint64_t getMonotonicMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool Session::pollReconnectCancelled()
+{
+    SDL_PumpEvents();
+
+    // Watch close events without removing them or changing their order.
+    SDL_FilterEvents([](void* userdata, SDL_Event* event) -> int {
+        auto* session = static_cast<Session*>(userdata);
+        if (event->type == SDL_QUIT ||
+                (event->type == SDL_WINDOWEVENT &&
+                 event->window.event == SDL_WINDOWEVENT_CLOSE &&
+                 event->window.windowID == SDL_GetWindowID(session->m_Window))) {
+            session->m_UserRequestedQuit = true;
+        }
+        return 1;
+    }, this);
+
+    // Leave window and controller events queued for the main loop.
+    SDL_Event event;
+    while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_QUIT, SDL_QUIT) > 0) {
+        m_UserRequestedQuit = true;
+    }
+    while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_KEYDOWN, SDL_KEYUP) > 0) {
+        if (event.type == SDL_KEYDOWN && event.key.keysym.sym == SDLK_ESCAPE) {
+            m_UserRequestedQuit = true;
+        }
+    }
+
+    // Don't replay mouse input made against a frozen picture.
+    SDL_FlushEvents(SDL_MOUSEMOTION, SDL_MOUSEWHEEL);
+
+    return m_UserRequestedQuit;
+}
+
+bool Session::tryReconnect(int errorCode)
+{
+    if (!m_Preferences->autoReconnect || m_UserRequestedQuit ||
+            !m_ReconnectPolicy.onTerminated(errorCode, getMonotonicMs())) {
+        return false;
+    }
+
+    const QByteArray windowTitle = SDL_GetWindowTitle(m_Window);
+    m_Reconnecting = true;
+    m_InputHandler->raiseAllKeys();
+    m_InputHandler->releaseAllEmulatedMouseButtons();
+
+    // Release the old connection before waiting. This also stops stale audio.
+    SDL_LockMutex(m_DecoderLock);
+    delete m_VideoDecoder;
+    m_VideoDecoder = nullptr;
+    SDL_UnlockMutex(m_DecoderLock);
+    LiStopConnection();
+    m_ConnectionPoor = false;
+
+    bool connected = false;
+    while (!connected && !m_UserRequestedQuit) {
+        const int delayMs = m_ReconnectPolicy.beginAttempt();
+        if (delayMs < 0) {
+            break;
+        }
+
+        QElapsedTimer delay;
+        delay.start();
+        while (!pollReconnectCancelled() && delay.elapsed() < delayMs) {
+            const int remainingSeconds = (delayMs - static_cast<int>(delay.elapsed()) + 999) / 1000;
+            if (m_ReconnectCountdownSeconds != remainingSeconds) {
+                m_ReconnectCountdownSeconds = remainingSeconds;
+                updateStatusOverlay();
+            }
+            SDL_Delay(20);
+        }
+        m_ReconnectCountdownSeconds = 0;
+        if (m_UserRequestedQuit) {
+            break;
+        }
+        updateStatusOverlay();
+
+        // Message counters restart with each connection, so the key cannot be reused.
+        generateRemoteInputKey();
+
+        AsyncConnectionStartThread thread(this, true);
+        thread.start();
+        while (!thread.wait(20)) {
+            if (pollReconnectCancelled()) {
+                // LiStartConnection() clears earlier interrupts, so keep asking.
+                LiInterruptConnection();
+            }
+        }
+        connected = m_AsyncConnectionSuccess && !m_UserRequestedQuit;
+    }
+
+    m_Reconnecting = false;
+    SDL_SetWindowTitle(m_Window, windowTitle.constData());
+
+    if (connected) {
+        m_ReconnectPolicy.onConnected(getMonotonicMs());
+
+        // Ask the main loop to create a decoder for the new stream.
+        SDL_Event event = {};
+        event.type = SDL_RENDER_DEVICE_RESET;
+        SDL_PushEvent(&event);
+    }
+    updateStatusOverlay();
+    return connected;
 }
 
 void Session::flushWindowEvents()
@@ -1936,6 +2100,8 @@ void Session::start()
 
 void Session::interrupt()
 {
+    m_UserRequestedQuit.store(true, std::memory_order_relaxed);
+
     // Stop any connection in progress
     LiInterruptConnection();
 
@@ -2001,6 +2167,7 @@ void Session::exec()
     // we've emitted from the async connection thread.
     QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     QCoreApplication::sendPostedEvents();
+    m_ReconnectPolicy.onConnected(getMonotonicMs());
 
     int x, y, width, height;
     getWindowDimensions(m_StreamConfig.width, m_StreamConfig.height, false, x, y, width, height);
@@ -2208,6 +2375,7 @@ void Session::exec()
 #endif
         switch (event.type) {
         case SDL_QUIT:
+            m_UserRequestedQuit.store(true, std::memory_order_relaxed);
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "Quit event received");
             goto DispatchDeferredCleanup;
@@ -2223,8 +2391,20 @@ void Session::exec()
                 m_FlushingWindowEventsRef--;
                 break;
             case SDL_CODE_CONNECTION_TERMINATED:
-                handleConnectionTerminated(static_cast<int>(reinterpret_cast<intptr_t>(event.user.data1)));
-                goto DispatchDeferredCleanup;
+            {
+                const int errorCode = static_cast<int>(reinterpret_cast<intptr_t>(event.user.data1));
+                if (!tryReconnect(errorCode)) {
+                    if (!m_UserRequestedQuit) {
+                        handleConnectionTerminated(errorCode);
+                    }
+                    goto DispatchDeferredCleanup;
+                }
+                break;
+            }
+            case SDL_CODE_CONNECTION_STATUS:
+                m_ConnectionPoor = reinterpret_cast<intptr_t>(event.user.data1) == CONN_STATUS_POOR;
+                updateStatusOverlay();
+                break;
             case SDL_CODE_GAMECONTROLLER_RUMBLE:
                 m_InputHandler->rumble((uint16_t)(uintptr_t)event.user.data1,
                                        (uint16_t)((uintptr_t)event.user.data2 >> 16),
@@ -2532,6 +2712,8 @@ void Session::exec()
     }
 
 DispatchDeferredCleanup:
+    m_ReconnectCountdownSeconds = 0;
+
     // Switch back to synchronous logging mode
     StreamUtils::exitAsyncLoggingMode();
 

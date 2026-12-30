@@ -13,6 +13,7 @@
 #include "video/decoder.h"
 #include "audio/renderers/renderer.h"
 #include "video/overlaymanager.h"
+#include "reconnectpolicy.h"
 
 class Session : public QObject
 {
@@ -72,7 +73,15 @@ private:
 
     void dispatchDeferredCleanup();
 
-    bool startConnectionAsync();
+    bool startConnectionAsync(bool reconnecting);
+
+    void generateRemoteInputKey();
+
+    // Returns true once the stream is running again.
+    bool tryReconnect(int errorCode);
+
+    // Returns true if the user asked to stop while we were offline.
+    bool pollReconnectCancelled();
 
     bool validateLaunch(SDL_Window* testWindow);
 
@@ -93,6 +102,7 @@ private:
     void toggleFullscreen();
 
     void notifyMouseEmulationMode(bool enabled);
+    void updateStatusOverlay();
 
     void updateOptimalWindowDisplayMode();
 
@@ -171,6 +181,11 @@ private:
     int m_TerminationErrorCode;
     SdlInputHandler* m_InputHandler;
     int m_MouseEmulationRefCount;
+    bool m_ConnectionPoor;
+    ReconnectPolicy m_ReconnectPolicy;
+    std::atomic<bool> m_Reconnecting;
+    std::atomic<bool> m_UserRequestedQuit;
+    int m_ReconnectCountdownSeconds;
     int m_FlushingWindowEventsRef;
     QStringList m_LaunchWarnings;
     bool m_ShouldExit;
