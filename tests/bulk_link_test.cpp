@@ -267,7 +267,7 @@ void testExactAndReplacement() {
   Cable cable;
   const std::vector<std::size_t> sizes{0, 1, 20 * 1024 * 1024};
   for (std::size_t i = 0; i < sizes.size(); ++i) {
-    const auto bytes = payload(sizes[i], 100 + i);
+    const auto bytes = payload(sizes[i], static_cast<std::uint32_t>(100 + i));
     client.send(i + 1, 1, bytes);
     cable.pump(*client.link, *host.link);
     CHECK(host.delivered.size() == i + 1);

@@ -19,6 +19,5 @@ SOURCES += \
     $$PWD/../app/productivity/mux.cpp
 
 DEFINES += SDL_MAIN_HANDLED
-QMAKE_CXXFLAGS += /W4 /WX
 QMAKE_LIBDIR += $$PWD/../libs/windows/lib/x64
 LIBS += -llibssl -llibcrypto -lSDL2 -lws2_32
