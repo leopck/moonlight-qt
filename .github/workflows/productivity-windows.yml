@@ -129,7 +129,12 @@ jobs:
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS_PATH=%%i"
           call "%VS_PATH%\VC\Auxiliary\Build\vcvars64.bat"
-          cl /nologo /EHsc /std:c++17 /W4 /D_CRT_SECURE_NO_WARNINGS /Iapp app\productivity\clipboard.cpp tests\native_clipboard_smoke.cpp /Fe:build\native_clipboard_smoke.exe user32.lib ole32.lib shell32.lib bcrypt.lib
+          cl /nologo /W4 /WX /D_CRT_SECURE_NO_WARNINGS /Imoonlight-common-c\moonlight-common-c\src moonlight-common-c\moonlight-common-c\src\ClipboardSnapshot.c tests\clipboard_snapshot_test.c /Fe:build\clipboard_snapshot_test.exe
+          if errorlevel 1 exit /b 1
+          build\clipboard_snapshot_test.exe
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /std:c++17 /W4 /D_CRT_SECURE_NO_WARNINGS /Iapp /Imoonlight-common-c\moonlight-common-c\src app\productivity\clipboard.cpp moonlight-common-c\moonlight-common-c\src\ClipboardSnapshot.c tests\native_clipboard_smoke.cpp /Fe:build\native_clipboard_smoke.exe user32.lib ole32.lib shell32.lib bcrypt.lib
+          if errorlevel 1 exit /b 1
           set SUNSHINE_NATIVE_WINDOWS_CLIPBOARD_TEST=1
           build\native_clipboard_smoke.exe
 

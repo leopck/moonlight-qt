@@ -1,5 +1,6 @@
 #if defined(_WIN32)
 #include "productivity/clipboard.h"
+#include "ClipboardSnapshot.h"
 
 #include <windows.h>
 #include <shlobj.h>
