@@ -915,6 +915,79 @@ int main() {
     receiver.stop();
   }
 
+  // 13. The phone clients' portable codec and the native clipboard read each other.
+  {
+    const std::u16string typed = u"Phone line 1\nline 2 \u03bb";
+    const std::wstring pasted = L"Phone line 1\r\nline 2 \u03bb";
+    const auto *units = reinterpret_cast<const std::uint16_t *>(typed.data());
+    Bytes text(LiClipboardEncodeText(units, typed.size(), nullptr, 0));
+    LiClipboardEncodeText(units, typed.size(), text.data(), text.size());
+    const LI_CLIP_ITEM item {LI_CLIP_TEXT, text.data(), text.size()};
+    Bytes wire(LiClipboardBuildSnapshot(&item, 1, nullptr, 0));
+    LiClipboardBuildSnapshot(&item, 1, wire.data(), wire.size());
+
+    writeClipboardFormats({});
+    Manager native;
+    Outbox outbound;
+    BufferOutbox outboundBuffers;
+    if (!native.start(
+            [&](std::uint32_t f, std::uint64_t t, int fd) { outbound.capture(f, t, fd); },
+            {}, logStartFailure,
+            [&](std::uint32_t f, Bytes &&b) { return outboundBuffers.capture(f, std::move(b)); })) {
+      std::cerr << "FAIL [13]: start()\n";
+      return 74;
+    }
+    if (!native.applyRemoteBuffer(productivity::clipboard::kSnapshotFormatId, wire)) {
+      std::cerr << "FAIL [13]: native side rejected the portable snapshot\n";
+      return 75;
+    }
+    bool matched = false;
+    for (int i = 0; i < 100 && !matched; ++i) {
+      matched = readClipboardFormat(CF_UNICODETEXT) == wideBytes(pasted);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (!matched) {
+      std::cerr << "FAIL [13]: phone text did not land on the Windows clipboard\n";
+      return 76;
+    }
+
+    // A plain screenshot: 2x1 pixels, 32 bits, no PNG.
+    Bytes dib(40 + 8);
+    dib[0] = 40;
+    dib[4] = 2;
+    dib[8] = 1;
+    dib[12] = 1;
+    dib[14] = 32;
+    const Bytes copied = wideBytes(L"PC\r\ntext");
+    if (!writeClipboardFormats({{CF_UNICODETEXT, copied}, {CF_DIB, dib}}) ||
+        !outboundBuffers.waitForCapture(std::chrono::seconds(5))) {
+      std::cerr << "FAIL [13]: no native capture\n";
+      return 77;
+    }
+    const Bytes &sent = *outboundBuffers.captured;
+    LI_CLIP_ITEM items[LI_CLIP_MAX_ITEMS];
+    const int count = LiClipboardParseSnapshot(sent.data(), sent.size(), items);
+    bool textOk = false;
+    bool imageOk = false;
+    for (int i = 0; i < count; ++i) {
+      if (items[i].kind == LI_CLIP_TEXT) {
+        std::u16string read(LiClipboardDecodeText(items[i].data, items[i].size, nullptr, 0), u'\0');
+        LiClipboardDecodeText(items[i].data, items[i].size,
+                              reinterpret_cast<std::uint16_t *>(read.data()), read.size());
+        textOk = read == u"PC\ntext";
+      } else if (items[i].kind == LI_CLIP_DIB) {
+        std::uint8_t header[LI_CLIP_BMP_HEADER_BYTES];
+        imageOk = items[i].size >= dib.size() &&
+                  LiClipboardBmpHeader(items[i].data, items[i].size, header) == 0 && header[10] == 54;
+      }
+    }
+    native.stop();
+    if (!textOk || !imageOk) {
+      std::cerr << "FAIL [13]: portable codec could not read the native snapshot (" << count << " items)\n";
+      return 78;
+    }
+  }
+
   // 12. Two sessions that pass each copy on to the other must not send it in circles,
   //     but the same text copied again by the user is sent again.
   {
@@ -969,7 +1042,7 @@ int main() {
     }
   }
 
-  std::cout << "PASS: Moonlight MSVC native Win32 clipboard smoke tests (12/12)\n";
+  std::cout << "PASS: Moonlight MSVC native Win32 clipboard smoke tests (13/13)\n";
   return 0;
 }
 #else
