@@ -1,0 +1,23 @@
+name: Clipboard proof (temporary)
+on: push
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          cl /nologo /W4 /WX /D_CRT_SECURE_NO_WARNINGS ClipboardSnapshot.c clipboard_snapshot_test.c /Fe:codec.exe || exit /b 1
+          for %%v in (old new) do cl /nologo /EHsc /std:c++17 /W4 /D_CRT_SECURE_NO_WARNINGS /I%%v /I. %%v\productivity\clipboard.cpp ClipboardSnapshot.c native_clipboard_smoke.cpp /Fe:%%v.exe user32.lib ole32.lib shell32.lib bcrypt.lib || exit /b 1
+      - shell: pwsh
+        run: |
+          $env:SUNSHINE_NATIVE_WINDOWS_CLIPBOARD_TEST = '1'
+          .\codec.exe
+          if ($LASTEXITCODE) { throw 'codec' }
+          foreach ($i in 1..3) { .\old.exe; "old code run $i exit $LASTEXITCODE" }
+          $bad = 0
+          foreach ($i in 1..8) { .\new.exe; "new code run $i exit $LASTEXITCODE"; if ($LASTEXITCODE) { $bad++ } }
+          if ($bad) { throw "$bad of 8 failed" }
