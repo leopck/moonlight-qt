@@ -988,6 +988,84 @@ int main() {
     }
   }
 
+  // 14. A program that announces a copy and adds the content later (as .NET does)
+  //     must be able to finish it, and content that is made on request still arrives.
+  {
+    const std::wstring late = L"Added after 300 ms";
+    const std::wstring onRequest = L"Made on request";
+    for (const bool answers : {false, true}) {
+      Manager native;
+      Outbox outbound;
+      if (!native.start([&](std::uint32_t f, std::uint64_t t, int fd) { outbound.capture(f, t, fd); }, {},
+                        logStartFailure)) {
+        std::cerr << "FAIL [14]: start()\n";
+        return 79;
+      }
+      std::atomic<bool> copied {false};
+      std::atomic<bool> done {false};
+      std::thread program([&]() {
+        WNDCLASSW windowClass {};
+        windowClass.lpfnWndProc = [](HWND window, UINT message, WPARAM format, LPARAM param) -> LRESULT {
+          if (message == WM_RENDERFORMAT && format == CF_UNICODETEXT) {
+            setClipboardFormatOpen(CF_UNICODETEXT, wideBytes(L"Made on request"));
+            return 0;
+          }
+          return DefWindowProcW(window, message, format, param);
+        };
+        windowClass.hInstance = GetModuleHandleW(nullptr);
+        windowClass.lpszClassName = L"ClipboardSmokeOwner";
+        RegisterClassW(&windowClass);
+        const HWND window = CreateWindowExW(0, windowClass.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
+                                            windowClass.hInstance, nullptr);
+        if (!window || !OpenClipboard(window)) {
+          return;
+        }
+        EmptyClipboard();
+        SetClipboardData(CF_UNICODETEXT, nullptr);
+        CloseClipboard();
+        if (answers) {
+          copied = true;
+          while (!done) {
+            MSG message;
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+              DispatchMessageW(&message);
+            }
+            Sleep(10);
+          }
+        } else {
+          Sleep(300);
+          // The retries that .NET makes, without handling messages in between.
+          for (int attempt = 0; attempt < 10 && !copied; ++attempt) {
+            if (OpenClipboard(window)) {
+              EmptyClipboard();
+              copied = setClipboardFormatOpen(CF_UNICODETEXT, wideBytes(late));
+              CloseClipboard();
+            } else {
+              Sleep(100);
+            }
+          }
+        }
+        DestroyWindow(window);
+      });
+      const bool captured = outbound.waitForCapture(std::chrono::seconds(8));
+      done = true;
+      program.join();
+      native.stop();
+      if (!copied) {
+        std::cerr << "FAIL [14]: clipboard sync blocked another program's copy\n";
+        return 80;
+      }
+      LI_CLIP_ITEM items[LI_CLIP_MAX_ITEMS];
+      const Bytes expected = wideBytes(answers ? onRequest : late);
+      if (!captured || LiClipboardParseSnapshot(outbound.captured->data(), outbound.captured->size(), items) != 1 ||
+          Bytes(static_cast<const std::uint8_t *>(items[0].data),
+                static_cast<const std::uint8_t *>(items[0].data) + items[0].size) != expected) {
+        std::cerr << "FAIL [14]: content was not sent, case " << answers << "\n";
+        return 81;
+      }
+    }
+  }
+
   // 12. Two sessions that pass each copy on to the other must not send it in circles,
   //     but the same text copied again by the user is sent again.
   {
@@ -1042,7 +1120,7 @@ int main() {
     }
   }
 
-  std::cout << "PASS: Moonlight MSVC native Win32 clipboard smoke tests (13/13)\n";
+  std::cout << "PASS: Moonlight MSVC native Win32 clipboard smoke tests (14/14)\n";
   return 0;
 }
 #else
